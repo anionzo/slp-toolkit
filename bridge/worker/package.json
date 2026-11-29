@@ -1,0 +1,19 @@
+{
+  "name": "slp-event-bridge-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute slp-bridge --remote --file=./schema.sql",
+    "db:init:local": "wrangler d1 execute slp-bridge --local --file=./schema.sql",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/state.test.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260101.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.0.0"
+  }
+}

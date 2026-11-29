@@ -1,0 +1,66 @@
+# SLP Event-Bridge (Cloudflare Workers + D1 Free Tier & Paseo Plugin)
+
+Cầu nối sự kiện **0 đồng ($0/tháng)** chạy trên **Cloudflare Free Tier** (Workers + D1 SQLite + Cron Trigger retry), kết nối máy chạy Paseo (`slp.ps1` / `slp.sh`) với **Grok Bot Webhook Routine** (hoặc Telegram/Discord/Slack webhook bất kỳ).
+
+## Thành phần
+- `bridge/worker/`: Cloudflare Worker + D1 SQLite
+  - `schema.sql`: 2 bảng `tasks` (task correlation) và `events` (`event_id PRIMARY KEY` chống trùng nguyên tử).
+  - `src/state.ts`: Statechart thuần, kiểm HMAC-SHA256 + chống replay (±5 phút), loop guard (`origin=bot:*`), strict correlation, retry backoff tối đa 3 lần, payload `data_only_not_command` (< 2 KB).
+  - `src/index.ts`: Endpoint `/health`, `/tasks/register`, `/tasks/:id`, `/events` + Cron `*/5 * * * *` tự retry khi Bot trả `429`/`5xx`.
+  - `test/state.test.ts`: Kiểm thử tự động (chạy bằng `node --test`, không cần cài thêm thư viện).
+- `bridge/paseo-plugin/`: Plugin Paseo (`>= 0.14`) lắng nghe `agent.turn.after` cho **mọi provider** (Claude, Antigravity `agy`, Codex, OpenCode, Pi, Grok), đọc sẵn 4 nhãn `slp-project`, `slp-task`, `slp-origin`, `slp-report`, ký HMAC và đẩy lên Worker.
+
+---
+
+## Triển khai trong 5 phút (100% Free Tier, không cần gắn thẻ tín dụng)
+
+### Bước 1: Tạo D1 database và chạy schema
+```bash
+cd bridge/worker
+npm install
+npx wrangler login
+npx wrangler d1 create slp-bridge
+```
+Chép `database_id` vừa in ra vào `bridge/worker/wrangler.toml`, sau đó khởi tạo bảng:
+```bash
+npm run db:init
+```
+
+### Bước 2: Đặt Secrets trên Cloudflare (không lưu key trong repo)
+```bash
+# 1. Chuỗi bí mật chung để máy local (Paseo plugin) ký HMAC
+npx wrangler secret put SLP_HMAC_SECRET
+
+# 2. Bearer token để Bot gọi /tasks/register và /tasks/:id
+npx wrangler secret put BRIDGE_API_TOKEN
+
+# 3. Bản đồ bot_id -> Webhook URL + token (có thể khai báo nhiều Bot + key "default")
+npx wrangler secret put BOT_WEBHOOKS_JSON
+```
+Mẫu JSON cho `BOT_WEBHOOKS_JSON` (dán khi Wrangler hỏi):
+```json
+{
+  "grok-code": { "url": "https://api.example/webhook/grok-code", "token": "YOUR_GROK_WEBHOOK_KEY" },
+  "default":   { "url": "https://api.example/webhook/default",   "token": "YOUR_DEFAULT_KEY" }
+}
+```
+*(Tùy chọn: đặt thêm `npx wrangler secret put ALLOWED_PROJECTS` ví dụ `my-app,my-api` để giới hạn project được phép bắn sự kiện.)*
+
+### Bước 3: Deploy Worker
+```bash
+npm run deploy
+```
+Kiểm tra nhanh: `curl https://slp-event-bridge.<subdomain>.workers.dev/health` → `{"ok":true,"service":"slp-event-bridge"}`.
+
+### Bước 4: Cấu hình Paseo Plugin trên máy riêng
+1. Chép `bridge/paseo-plugin/bridge.config.example.json` sang `~/.slp/bridge.json` (hoặc `%USERPROFILE%\.slp\bridge.json` trên Windows) và điền `workerUrl` + `hmacSecret` trùng với `SLP_HMAC_SECRET`.
+2. Cài/nạp plugin trong thư mục `bridge/paseo-plugin/` vào Paseo daemon theo tài liệu plugin của phiên bản Paseo bạn đang dùng (`paseo plugin --help`).
+3. Từ giờ, mỗi khi bạn chạy `slp.ps1 run` hoặc `slp.sh run` (dù `inboxMode` là `home` hay `local`), agent đã có sẵn đủ nhãn `slp-project`, `slp-task`, `slp-origin`, `slp-report` — khi agent xong lượt, plugin tự ký HMAC gửi tóm tắt về đúng Bot!
+
+---
+
+## Kiểm thử cục bộ (không cần tài khoản Cloudflare)
+```bash
+cd bridge/worker
+node --test test/state.test.ts
+```

@@ -1,0 +1,22 @@
+# AGENTS.md — Hướng dẫn chung cho AI Agent
+
+Kho `slp-toolkit` là bộ khuôn công khai, dùng được trên **Windows, macOS và Linux** với nhiều AI coding agent (Antigravity `agy`, Claude Code, OpenAI Codex, OpenCode, Pi, Grok, Cursor, GitHub Copilot…):
+
+1. **Bộ công cụ SLP (Supervisor – Lead – Peer)** trên Paseo (`slp.ps1` cho Windows/pwsh, `slp.sh` cho macOS/Linux, `slp/roles/`, `slp/templates/`).
+2. **3 Skill chuẩn mở đa nền tảng** tại `.agents/skills/`:
+   - `hoc-thuat-viet-trinh-bay`: văn phong, dịch thuật, trích dẫn, trình bày Word/LaTeX.
+   - `hoc-thuat-nghien-cuu`: tìm & kiểm nguồn, tổng quan/SLR, đề cương, thực nghiệm, bài báo, phản biện, bảo vệ, đạo đức AI.
+   - `ky-thuat-thiet-ke-kiem-chung`: Foundational Thinking, Statecharts & Invariant Verification cho task kỹ thuật `Rigour: high` (lấy cảm hứng từ `backnotprop/pstack`).
+
+## Quy tắc cốt lõi khi vận hành SLP (Lead / Nhạc trưởng)
+- **Không khóa cứng một provider**: Luôn tôn trọng lựa chọn provider/model của người dùng. Khi người dùng đổi nhà cung cấp cho 1 vai trò, toàn bộ vai trò, hoặc riêng 1 project (vd. *"Peer chạy agy, Supervisor chạy claude, project kia chạy codex"*), cập nhật ngay bằng `slp use` (`./slp.ps1 use ...` hoặc `./slp.sh use ...`) để các lần `run` sau tự áp dụng. Kiểm tra provider hiện có bằng `slp providers` và `slp config [project]`.
+- **Quản lý `inbox` & tương thích sandbox**: Mặc định `inboxMode = home` (`<SLP_HOME>/projects/<tên>/inbox/`); với provider chạy sandbox như Codex, dùng `inboxMode = local` (`<repo>/.slp/inbox/`, tự thêm `.slp/` vào `.git/info/exclude`). Cất gọn báo cáo cũ bằng `slp inbox <project> -Archive` (`--archive`) sau khi nghiệm thu hoặc trước khi `paseo send` lượt mới.
+- **Task rủi ro cao (`-Rigour high` / `--rigour high`)**: Với concurrency, state machine, webhook/retry, auth/billing hoặc thiết kế mù, chốt cấu trúc dữ liệu, statechart và invariants trước khi chia việc; không dùng cho CRUD/UI đơn giản.
+- **Dữ liệu tách khỏi bộ công cụ**: Dữ liệu điều phối (`projects.json`, `config.json`, `projects/<tên>/`) lưu ở thư mục chỉ định bởi `SLP_HOME` (mặc định `~/.slp`), không ghi vào repo bộ công cụ này.
+- **Một workspace Paseo / project**: Luôn gọi `slp run <project> ...` (không gọi `paseo run` trực tiếp từ bên trong agent Paseo vì sẽ bỏ qua `--cwd`). Mặc định agent chạy thẳng trong repo project; chỉ bật `-Worktree` / `--worktree` khi người dùng yêu cầu.
+- **Một Peer ghi code mỗi lúc**: Không xóa Peer sau khi xong — dùng `paseo archive <id>` để giữ ngữ cảnh và gọi lại bằng `paseo send` khi cần.
+- **Không poll, luôn treo `paseo wait`**: Sau mỗi lệnh `run` hoặc `paseo send`, chạy nền `paseo wait <id>` rồi đọc báo cáo tại `<SLP_HOME>/projects/<tên>/inbox/<agent>-report.md`.
+- **Knowns (nếu project có `.knowns/`)**: Lấy docs, task, decision, memory trực tiếp từ Knowns (`knowns ... --plain`). Không tạo bản trùng, không tự chạy `knowns init` hay `knowns migrate`.
+- **Cổng duyệt của người dùng**: Dừng hỏi người dùng trước khi sửa contract, merge vào nhánh chính, xóa dữ liệu, deploy hoặc đóng task `done`.
+
+Xem tài liệu đầy đủ tại `docs/slp/README.md` và các file vai trò trong `slp/roles/`.

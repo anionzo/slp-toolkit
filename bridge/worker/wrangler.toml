@@ -1,0 +1,19 @@
+name = "slp-event-bridge"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# Cloudflare Free Tier: Cron Triggers (tối đa 5 cron miễn phí) dùng để retry các sự kiện 429/5xx có backoff
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Chạy `npx wrangler d1 create slp-bridge` rồi dán database_id thật vào đây
+[[d1_databases]]
+binding = "DB"
+database_name = "slp-bridge"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Secrets cấu hình bằng `npx wrangler secret put ...` (KHÔNG ghi bí mật vào file này):
+#   SLP_HMAC_SECRET     chuỗi bí mật dùng chung với Paseo plugin để ký X-SLP-Signature
+#   BRIDGE_API_TOKEN    Bearer token để Bot gọi /tasks/register và /tasks/:id
+#   BOT_WEBHOOKS_JSON   JSON map bot_id -> { "url": "https://...", "token": "..." } (có thể thêm key "default")
+#   ALLOWED_PROJECTS    (tùy chọn) danh sách project cho phép, ngăn cách dấu phẩy (rỗng = cho mọi project)
