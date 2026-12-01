@@ -62,6 +62,7 @@ $Registry = Join-Path $Data 'projects.json'
 $GlobalConfigPath = Join-Path $Data 'config.json'
 $RolesDir = Join-Path (Join-Path $Hub 'slp') 'roles'
 $RigourSkillPath = Join-Path (Join-Path (Join-Path (Join-Path $Hub '.agents') 'skills') 'ky-thuat-thiet-ke-kiem-chung') 'SKILL.md'
+$HandoffSkillPath = Join-Path (Join-Path (Join-Path (Join-Path $Hub '.agents') 'skills') 'slp-handoff') 'SKILL.md'
 
 function Resolve-PaseoPath {
   if ($env:PASEO_BIN -and (Test-Path $env:PASEO_BIN)) { return $env:PASEO_BIN }
@@ -589,6 +590,7 @@ switch ($Cmd) {
 
     $prompt = "You are SLP $Role '$Name' for project '$projName' (task_id: $effTaskId). " +
     "Role instructions: $roleFile - read and follow them first. " +
+    "Handoff instructions: $HandoffSkillPath - read and follow them when continuing prior work, replacing another session, approaching context compaction, or stopping mid-task. " +
     "SLP toolkit folder: $Hub. " +
     "SLP orchestration folder for this project (protocol, agents): $state. " +
     "Inbox folder for this run (mode=$($ib.Mode)): $inboxDir - write your report and any proposal/design files here. " +

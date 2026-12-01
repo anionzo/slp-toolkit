@@ -3,10 +3,11 @@
 Kho `slp-toolkit` là bộ khuôn công khai, dùng được trên **Windows, macOS và Linux** với nhiều AI coding agent (Antigravity `agy`, Claude Code, OpenAI Codex, OpenCode, Pi, Grok, Cursor, GitHub Copilot…):
 
 1. **Bộ công cụ SLP (Supervisor – Lead – Peer)** trên Paseo (`slp.ps1` cho Windows/pwsh, `slp.sh` cho macOS/Linux, `slp/roles/`, `slp/templates/`).
-2. **3 Skill chuẩn mở đa nền tảng** tại `.agents/skills/`:
+2. **4 Skill chuẩn mở đa nền tảng** tại `.agents/skills/`:
    - `hoc-thuat-viet-trinh-bay`: văn phong, dịch thuật, trích dẫn, trình bày Word/LaTeX.
    - `hoc-thuat-nghien-cuu`: tìm & kiểm nguồn, tổng quan/SLR, đề cương, thực nghiệm, bài báo, phản biện, bảo vệ, đạo đức AI.
    - `ky-thuat-thiet-ke-kiem-chung`: Foundational Thinking, Statecharts & Invariant Verification cho task kỹ thuật `Rigour: high` (lấy cảm hứng từ `backnotprop/pstack`).
+   - `slp-handoff`: bàn giao ngữ cảnh giữa các session — khi nào handoff, context lưu ở đâu, khuôn file và checklist khôi phục. `slp run` tự trỏ skill này trong prompt agent mới.
 
 ## Quy tắc cốt lõi khi vận hành SLP (Lead / Nhạc trưởng)
 - **Không khóa cứng một provider**: Luôn tôn trọng lựa chọn provider/model của người dùng. Khi người dùng đổi nhà cung cấp cho 1 vai trò, toàn bộ vai trò, hoặc riêng 1 project (vd. *"Peer chạy agy, Supervisor chạy claude, project kia chạy codex"*), cập nhật ngay bằng `slp use` (`./slp.ps1 use ...` hoặc `./slp.sh use ...`) để các lần `run` sau tự áp dụng. Kiểm tra provider hiện có bằng `slp providers` và `slp config [project]`.

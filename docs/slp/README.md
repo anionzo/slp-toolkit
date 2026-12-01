@@ -108,6 +108,12 @@ Khi chạy thật (không `-DryRun` / `--dry-run`), `slp` kiểm tra nhanh `pase
 - Quy trình Peer với task Knowns: `in-progress` → `--plan` → `--append-notes` → `--check-ac` khi AC thật sự đạt → `in-review`. **Không bao giờ đặt `done`**.
 - Project không có Knowns: dùng `notes/`, `contract.md`, `decisions.md`, `tasks.md` trong `<SLP_HOME>/projects/<tên>/`. Bộ công cụ **không** tự chạy `knowns init` hay `knowns migrate`.
 
+## 5b. Bàn giao giữa các session (handoff)
+
+Skill chuẩn: [`.agents/skills/slp-handoff/SKILL.md`](../../.agents/skills/slp-handoff/SKILL.md). `slp run` (cả `slp.ps1` lẫn `slp.sh`) tự trỏ skill này trong prompt của agent mới cho mọi provider.
+
+Handoff **không** phải nghi thức cho mọi Peer xong việc — báo cáo 6 ô là đủ. Dùng khi: thay Lead/Peer, khôi phục sau error/compaction, đổi provider/model, dừng giữa task, hoặc kết thúc batch mà còn việc chờ. Nguyên tắc: chốt state bền trước (git SHA, Knowns/`tasks.md`, `agents.md`, report), rồi ghi `inbox/handoff-<agent>-<yyyyMMdd-HHmm>.md`; session mới phải kiểm chứng lại thực tế, không tin handoff một cách mù. Skill kèm hướng dẫn cài Knowns (`npm i -g knowns`) và fallback khi project không có Knowns.
+
 ## 6. Dùng lại Peer hay tạo mới
 
 | Tình huống | Nên làm |
