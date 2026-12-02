@@ -36,6 +36,10 @@ Cách dùng:
   ./slp.sh inbox [<tên>] [--archive] [--mode home|local]
   ./slp.sh run <tên> <task-id | "việc" | file.md> [tùy chọn]
   ./slp.sh status [<tên>]
+  ./slp.sh session <tên>                         Sổ session của project (agents.md): đọc tiếp / mở lại
+  ./slp.sh session <tên> add [<agent-id>] [--role lead|supervisor|peer] [--name ..] [--provider ..] [--model ..] [--task-id ..]
+                                                 Đăng ký session (mặc định: session Paseo hiện tại = $PASEO_AGENT_ID, vai trò lead)
+  ./slp.sh session <tên> set <agent-id|tên> --status <đang làm|idle|archived|handed-off|...>
 
 Tùy chọn cho run:
   --role <peer|lead|supervisor>    Vai trò (mặc định: peer)
@@ -445,6 +449,42 @@ init_state() {
   echo "$state"
 }
 
+# agents.md = sổ session bền của project: mỗi dòng một agent/session (Paseo agent id hoặc session id của CLI khác).
+US="$(printf '\037')"
+
+# In các dòng dữ liệu: số-dòng US thời-điểm US tên US vai-trò US provider US model US id US task US trạng-thái
+agents_rows() {
+  awk '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*\|/ {
+      if ($0 ~ /^[[:space:]]*\|[[:space:]|:-]+\|[[:space:]]*$/ || $0 ~ /\|[[:space:]]*Agent ID[[:space:]]*\|/) next
+      n = split($0, c, "|")
+      if (n < 10) next
+      out = NR
+      for (i = 2; i <= 9; i++) { v = c[i]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); out = out "\037" v }
+      print out
+    }' "$1"
+}
+
+agents_row() {
+  local out="|" v
+  for v in "$@"; do
+    v="$(printf '%s' "$v" | tr '|' '/' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [ -n "$v" ] || v="-"
+    out="$out $v |"
+  done
+  printf '%s\n' "$out"
+}
+
+agents_replace_line() {
+  local tmp="$1.tmp.$$"
+  SLP_ROW="$3" awk -v n="$2" 'NR == n { print ENVIRON["SLP_ROW"]; next } { print }' "$1" > "$tmp" && mv "$tmp" "$1"
+}
+
+agents_has_id() {
+  agents_rows "$1" | SLP_T="$2" awk -F"$US" '$7 == ENVIRON["SLP_T"] { f = 1 } END { exit !f }'
+}
+
 CMD="${1:-help}"
 if [ "$CMD" = "help" ] || [ "$CMD" = "-h" ] || [ "$CMD" = "--help" ]; then
   show_help; exit 0
@@ -665,6 +705,99 @@ EOF
     else
       "$PASEO" ls -g | grep -E '^AGENT ID|SLP ' || true
     fi
+    [ -z "$proj" ] || echo "Sổ session (kể cả đã archive, để đọc tiếp / mở lại): ./slp.sh session $proj"
+    ;;
+
+  session)
+    proj=""; action=""; target=""; s_role=""; s_name=""; s_p=""; s_m=""; s_task=""; s_status=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --role) s_role="${2:-}"; shift 2 ;;
+        --name) s_name="${2:-}"; shift 2 ;;
+        --provider) s_p="${2:-}"; shift 2 ;;
+        --model) s_m="${2:-}"; shift 2 ;;
+        --task-id) s_task="${2:-}"; shift 2 ;;
+        --status) s_status="${2:-}"; shift 2 ;;
+        --project|-p) proj="${2:-}"; shift 2 ;;
+        --*) die "Cờ không hợp lệ: $1" ;;
+        *)
+          if [ -z "$proj" ]; then proj="$1"
+          elif [ -z "$action" ]; then action="$1"
+          elif [ -z "$target" ]; then target="$1"
+          else die "Tham số thừa: $1"
+          fi
+          shift ;;
+      esac
+    done
+    [ -z "$s_role" ] || case "$s_role" in lead|peer|supervisor) ;; *) die "Role không hợp lệ: $s_role" ;; esac
+    [ -z "$s_name" ] || printf '%s' "$s_name" | grep -Eq '^[a-z0-9-]+$' || die "Tên session chỉ gồm chữ thường, số và dấu gạch ngang."
+    get_project_path "$proj" >/dev/null
+    agents_file="$(init_state "$proj")/agents.md"
+
+    case "$action" in
+      add)
+        id="${target:-${PASEO_AGENT_ID:-}}"
+        [ -n "$id" ] || die "Thiếu agent id (không có \$PASEO_AGENT_ID). Dùng: ./slp.sh session $proj add <agent-id> [--role lead|supervisor|peer]"
+        prov=""; model=""
+        if [ -n "$s_p" ] || [ -n "$s_m" ]; then
+          IFS='|' read -r prov model <<EOF
+$(slp_json norm "$s_p" "$s_m")
+EOF
+        fi
+        hit="$(agents_rows "$agents_file" | SLP_T="$id" awk -F"$US" '$7 == ENVIRON["SLP_T"]' | tail -n 1)"
+        if [ -n "$hit" ]; then
+          IFS="$US" read -r ln r_time r_name r_role r_p r_m r_id r_task r_status <<EOF
+$hit
+EOF
+          [ -z "$s_role" ] || r_role="$s_role"
+          [ -z "$s_name" ] || r_name="$s_name"
+          [ -z "$prov" ] || r_p="$prov"
+          [ -z "$model" ] || r_m="$model"
+          [ -z "$s_task" ] || r_task="$s_task"
+          r_status="${s_status:-đang làm}"
+          agents_replace_line "$agents_file" "$ln" "$(agents_row "$r_time" "$r_name" "$r_role" "$r_p" "$r_m" "$r_id" "$r_task" "$r_status")"
+          verb="Đã cập nhật"
+        else
+          r_role="${s_role:-lead}"
+          r_name="${s_name:-$r_role-$(date +%m%d-%H%M%S)}"
+          agents_row "$(date '+%Y-%m-%d %H:%M')" "$r_name" "$r_role" "$prov" "$model" "$id" "$s_task" "${s_status:-đang làm}" >> "$agents_file"
+          verb="Đã đăng ký"
+        fi
+        echo "$verb session '$r_name' ($r_role, $id) cho '$proj' -> $agents_file"
+        ;;
+
+      set)
+        [ -n "$target" ] && [ -n "$s_status" ] || die "Dùng: ./slp.sh session $proj set <agent-id|tên> --status <đang làm|idle|archived|handed-off|...>"
+        rows="$(agents_rows "$agents_file")"
+        hits="$(printf '%s\n' "$rows" | SLP_T="$target" awk -F"$US" 'NF > 1 && ($3 == ENVIRON["SLP_T"] || $7 == ENVIRON["SLP_T"])')"
+        if [ -z "$hits" ] && [ "${#target}" -ge 6 ]; then
+          hits="$(printf '%s\n' "$rows" | SLP_T="$target" awk -F"$US" 'NF > 1 && index($7, ENVIRON["SLP_T"]) == 1')"
+        fi
+        [ -n "$hits" ] || die "Không thấy session '$target' trong $agents_file (xem: ./slp.sh session $proj)"
+        ids="$(printf '%s\n' "$hits" | awk -F"$US" '{ print $7 }' | sort -u)"
+        [ "$(printf '%s\n' "$ids" | wc -l | tr -d ' ')" -le 1 ] || die "'$target' khớp nhiều session: $(printf '%s' "$ids" | tr '\n' ' '). Dùng agent id đầy đủ."
+        IFS="$US" read -r ln r_time r_name r_role r_p r_m r_id r_task r_status <<EOF
+$(printf '%s\n' "$hits" | tail -n 1)
+EOF
+        agents_replace_line "$agents_file" "$ln" "$(agents_row "$r_time" "$r_name" "$r_role" "$r_p" "$r_m" "$r_id" "$r_task" "$s_status")"
+        echo "Đã đặt trạng thái '$s_status' cho session '$r_name' ($r_id)."
+        ;;
+
+      ""|ls)
+        rows="$(agents_rows "$agents_file" | SLP_R="$s_role" SLP_S="$s_status" awk -F"$US" '(ENVIRON["SLP_R"] == "" || $4 == ENVIRON["SLP_R"]) && (ENVIRON["SLP_S"] == "" || $9 == ENVIRON["SLP_S"])')"
+        if [ -z "$rows" ]; then
+          echo "Chưa có session nào khớp trong $agents_file. Đăng ký session hiện tại: ./slp.sh session $proj add --role lead"
+        else
+          printf '%-16s  %-18s  %-10s  %-12s  %-14s  %-36s  %-12s  %s\n' "Thời điểm" "Tên" "Vai trò" "Provider" "Model" "Agent ID" "Trạng thái" "Task"
+          printf '%s\n' "$rows" | while IFS="$US" read -r _ r_time r_name r_role r_p r_m r_id r_task r_status; do
+            printf '%-16s  %-18s  %-10s  %-12s  %-14s  %-36s  %-12s  %s\n' "$r_time" "$r_name" "$r_role" "$r_p" "$r_m" "$r_id" "$r_status" "$r_task"
+          done
+          echo "Đọc tiếp: báo cáo inbox/<Tên>-report.md, handoff inbox/handoff-*.md. Mở lại: paseo send <id> --prompt-file <file> --no-wait rồi paseo wait <id> (hoặc paseo attach <id>)."
+        fi
+        ;;
+
+      *) die "Hành động không hợp lệ: '$action'. Dùng: ./slp.sh session <tên> [ls|add|set]" ;;
+    esac
     ;;
 
   run)
@@ -852,8 +985,13 @@ EOF
     if [ -n "$knowns_task" ]; then task_rel="knowns:$knowns_task"
     elif [ -n "$task_file" ]; then task_rel="${task_file#$DATA/}"
     fi
-    printf '| %s | %s | %s | %s | %s | %s | %s | đang làm |\n' \
-      "$(date '+%Y-%m-%d %H:%M')" "$name" "$role" "$eff_p" "$eff_m" "$agent_id" "$task_rel" >> "$state/agents.md"
+    # Session gọi `slp run` từ bên trong Paseo (thường là Lead/nhạc trưởng) được ghi sổ một lần để sau này đọc tiếp / mở lại.
+    caller="${PASEO_AGENT_ID:-}"
+    if [ -n "$caller" ] && [ "$caller" != "$agent_id" ] && ! agents_has_id "$state/agents.md" "$caller"; then
+      agents_row "$(date '+%Y-%m-%d %H:%M')" "lead-$(date +%m%d-%H%M%S)" "lead" "" "" "$caller" "conductor (tự ghi khi slp run)" "đang làm" >> "$state/agents.md"
+      echo "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$proj'. Sửa bằng: ./slp.sh session $proj add $caller --role <vai-trò> --name <tên>"
+    fi
+    agents_row "$(date '+%Y-%m-%d %H:%M')" "$name" "$role" "$eff_p" "$eff_m" "$agent_id" "$task_rel" "đang làm" >> "$state/agents.md"
     echo "Đã tạo agent '$name' ($eff_p${eff_m:+/$eff_m}, inbox=$ib_mode) cho '$proj' trên Paseo: $agent_id"
 
     if [ "$wait_flag" -eq 1 ]; then

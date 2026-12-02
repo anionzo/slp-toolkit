@@ -23,6 +23,8 @@ A lower layer never contradicts a higher one. When you believe it must, that is 
 
 On start and after every context compaction: re-read `protocol.md`, `agents.md`, the inbox, and the current tasks and decisions. Anything important lives in a file, never only in the conversation.
 
+**Session ledger (`agents.md`).** Every session that works on the project is registered there so it can be read or reopened later (`paseo send <id>`, `paseo attach <id>`), including archived ones. `slp run` registers each new agent, and registers the calling session (your `$PASEO_AGENT_ID`) as `lead` the first time. On start, register yourself explicitly with a clear name: `slp session <project> add -Role lead -Name <name>` (`--role`/`--name` in `slp.sh`; pass an id to register a session from another CLI, e.g. a Claude Code session id). List with `slp session <project>`.
+
 ## Provider & model switching (user-driven)
 Never hardcode or assume a single provider (Claude, Antigravity/agy, Codex, OpenCode, Pi, Grok…). Follow the user's current provider preference:
 - Inspect available providers and current effective config:
@@ -52,7 +54,7 @@ Never hardcode or assume a single provider (Claude, Antigravity/agy, Codex, Open
 - The command prints an agent ID. Immediately run `paseo wait <id>` **in the background** (e.g. Bash with `run_in_background`); you are notified when the Peer finishes, then read `inbox\<agent-name>-report.md`. Do not sit waiting; do not ask "done yet?".
 - **Never end your turn without that background `paseo wait` running.** Without it nothing wakes you and the batch stalls. Do not wait by polling for the report file: an older report with the same name makes the loop exit at once. If you send a Peer a follow-up, start a new background `paseo wait` for it.
 - Reuse a Peer for follow-up work in the same module: write the task to a file, then `paseo send <id> --prompt-file <file> --no-wait`, then `paseo wait <id>` again. A different task or a blind-design round gets a fresh agent.
-- Keep the status column in `agents.md` current (working, idle, archived). When fully done, `paseo archive <id>`.
+- Keep the status column in `agents.md` current: `slp session <project> set <id|name> -Status <idle|archived|handed-off>` (`--status` in `slp.sh`). When fully done, `paseo archive <id>` and mark it `archived`.
 - At most one writing Peer at a time per project (shared working tree), unless the user asks otherwise.
 
 ## When a Peer reports back

@@ -110,6 +110,9 @@ Không cần gõ lại `-Provider` / `-Model` ở mỗi lần chạy. Bạn đ�
 .\slp.ps1 inbox my-app -Archive                                                   # cất báo cáo/task cũ vào inbox/archive/YYYY-MM/
 .\slp.ps1 inbox my-api -Mode local                                                # đặt inbox trong <repo>/.slp/inbox/ (cho Codex/sandbox; tự ignore qua .git/info/exclude)
 .\slp.ps1 status my-app                                                           # xem agent SLP đang có trên Paseo
+.\slp.ps1 session my-app                                                          # sổ session của project (kể cả đã archive) để đọc tiếp / mở lại
+.\slp.ps1 session my-app add -Role lead -Name lead-chinh                          # đăng ký session hiện tại ($env:PASEO_AGENT_ID)
+.\slp.ps1 session my-app set peer-0412-101500 -Status archived                    # cập nhật trạng thái
 ```
 ```bash
 # macOS / Linux
@@ -119,6 +122,8 @@ Không cần gõ lại `-Provider` / `-Model` ở mỗi lần chạy. Bạn đ�
 ./slp.sh inbox my-app --archive
 ./slp.sh inbox my-api --mode local
 ./slp.sh status my-app
+./slp.sh session my-app add --role lead --name lead-chinh
+./slp.sh session my-app
 ```
 
 > **Tương thích sandbox tự động:** Mặc định `inboxMode` là `home` (`<SLP_HOME>/projects/<tên>/inbox/`). Nếu provider hiệu lực là `codex` và bạn chưa ép `inboxMode`, script tự chuyển sang `local` (`<repo>/.slp/inbox/`, tự thêm `.slp/` vào `.git/info/exclude` để không chạm `.gitignore`) nhằm tránh lỗi bị sandbox chặn ghi ngoài `cwd`. Mọi lần `run` đều gắn nhãn Paseo `slp-task`, `slp-origin`, `slp-report` để sẵn sàng nối với Event-Bridge.

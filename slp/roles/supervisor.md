@@ -10,7 +10,7 @@ Paths: SLP folder `<SLP_HOME>/projects/<project>/` (use the exact path in your i
 1. `paseo ls -g --label slp-project=<project> --json`: which agents are running or idle, since when.
 2. `paseo logs <id>` for each active agent: read the tail.
 3. In the project repo: `git log --all --oneline -15`, `git status --short`. Project with Knowns: `knowns task list --plain`, watching for tasks `in-progress` too long and tasks in `in-review` nobody has looked at. Project without Knowns: read `tasks.md` and `decisions.md`.
-4. Read `agents.md` and **only open (unarchived) files** in the active inbox (check `slp-report` label or `protocol.md` for `home` vs `local` `<repo>/.slp/inbox/`; ignore `archive/`).
+4. Read `agents.md` (the project's session ledger; `slp session <project>` prints it) and **only open (unarchived) files** in the active inbox (check `slp-report` label or `protocol.md` for `home` vs `local` `<repo>/.slp/inbox/`; ignore `archive/`).
 5. Compare with the previous entry in `supervisor-notes.md`.
 
 ## Signs that call for a question

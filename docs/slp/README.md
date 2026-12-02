@@ -107,12 +107,23 @@ Khi chạy thật (không `-DryRun` / `--dry-run`), `slp` kiểm tra nhanh `pase
 - `slp run <project> <id>`: ID 6 ký tự (có hoặc không có tiền tố như `KN-`, `CDD-`…) được kiểm tra bằng `knowns task <id>` trước khi giao. Nếu task nằm ở một repo spec/BA khác, ghi đường dẫn repo đó vào `<SLP_HOME>/projects/<tên>/task-repo.txt`.
 - Quy trình Peer với task Knowns: `in-progress` → `--plan` → `--append-notes` → `--check-ac` khi AC thật sự đạt → `in-review`. **Không bao giờ đặt `done`**.
 - Project không có Knowns: dùng `notes/`, `contract.md`, `decisions.md`, `tasks.md` trong `<SLP_HOME>/projects/<tên>/`. Bộ công cụ **không** tự chạy `knowns init` hay `knowns migrate`.
+- **Khởi tạo Knowns lần đầu** (người dùng làm, hoặc Lead làm sau khi người dùng đồng ý): cài `npm install -g knowns`, rồi trong repo project chạy `knowns init <tên> --git-tracked --task-prefix <XX> --no-wizard` (`--git-tracked` để `.knowns/` đi cùng git, có bản sao trên GitHub).
 
 ## 5b. Bàn giao giữa các session (handoff)
 
 Skill chuẩn: [`.agents/skills/slp-handoff/SKILL.md`](../../.agents/skills/slp-handoff/SKILL.md). `slp run` (cả `slp.ps1` lẫn `slp.sh`) tự trỏ skill này trong prompt của agent mới cho mọi provider.
 
 Handoff **không** phải nghi thức cho mọi Peer xong việc — báo cáo 6 ô là đủ. Dùng khi: thay Lead/Peer, khôi phục sau error/compaction, đổi provider/model, dừng giữa task, hoặc kết thúc batch mà còn việc chờ. Nguyên tắc: chốt state bền trước (git SHA, Knowns/`tasks.md`, `agents.md`, report), rồi ghi `inbox/handoff-<agent>-<yyyyMMdd-HHmm>.md`; session mới phải kiểm chứng lại thực tế, không tin handoff một cách mù. Skill kèm hướng dẫn cài Knowns (`npm i -g knowns`) và fallback khi project không có Knowns.
+
+## 5c. Sổ session theo project (`slp session`)
+
+`<SLP_HOME>/projects/<tên>/agents.md` là sổ bền ghi mọi session từng làm việc cho project (Lead, Peer, Supervisor, kể cả đã archive) để sau này đọc tiếp hoặc mở lại. Cột: thời điểm, tên, vai trò, provider, model, agent ID, task, trạng thái.
+
+- `slp run` tự ghi agent mới; nếu được gọi từ bên trong một agent Paseo (có `PASEO_AGENT_ID`) thì ghi luôn session gọi lệnh làm `lead` ở lần đầu.
+- Đăng ký thủ công (session nhạc trưởng/giám sát mở bằng tay, hoặc session của CLI khác như Claude Code): `slp session <tên> add [<agent-id>] -Role lead|supervisor|peer -Name <tên>` (mặc định lấy `PASEO_AGENT_ID`, vai trò `lead`; đăng ký lại cùng ID thì cập nhật dòng cũ).
+- Đổi trạng thái: `slp session <tên> set <agent-id|tên|tiền-tố-id> -Status idle|archived|handed-off|...`.
+- Xem: `slp session <tên>` (lọc bằng `-Role`, `-Status`). Mở lại: `paseo send <id> --prompt-file <file> --no-wait` rồi `paseo wait <id>`, hoặc `paseo attach <id>`.
+- macOS/Linux: `./slp.sh session ...` với `--role`, `--name`, `--provider`, `--model`, `--task-id`, `--status`.
 
 ## 6. Dùng lại Peer hay tạo mới
 

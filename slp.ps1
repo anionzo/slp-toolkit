@@ -17,6 +17,10 @@
     .\slp.ps1 inbox [<tên>] [-Archive] [-Mode home|local]   # xem/dọn inbox sang archive/ hoặc đặt vị trí inbox (home|local)
     .\slp.ps1 run <tên> <task-id | "việc" | file.md> [cờ]   # khởi chạy agent trên Paseo
     .\slp.ps1 status [<tên>]                                # xem agent SLP đang có trên Paseo
+    .\slp.ps1 session <tên>                                 # sổ session của project (agents.md): đọc tiếp / mở lại
+    .\slp.ps1 session <tên> add [<agent-id>] [-Role lead|supervisor|peer] [-Name ..] [-Provider ..] [-Model ..] [-TaskId ..]
+                                                            # đăng ký session (mặc định: session Paseo hiện tại = $env:PASEO_AGENT_ID, vai trò lead)
+    .\slp.ps1 session <tên> set <agent-id|tên> -Status <đang làm|idle|archived|handed-off|...>
 
   Tùy chọn cho run:
     -Role peer|supervisor|lead                              (mặc định peer)
@@ -29,7 +33,7 @@
     -Worktree [-Base <nhánh>]                               (chỉ khi người dùng yêu cầu: 1 worktree dùng chung do Paseo quản lý)
 #>
 param(
-  [Parameter(Position = 0)][ValidateSet('ls', 'add', 'rm', 'providers', 'models', 'use', 'config', 'inbox', 'run', 'status', 'help')][string]$Cmd = 'help',
+  [Parameter(Position = 0)][ValidateSet('ls', 'add', 'rm', 'providers', 'models', 'use', 'config', 'inbox', 'run', 'status', 'session', 'help')][string]$Cmd = 'help',
   [Parameter(Position = 1)][string]$Arg1,
   [Parameter(Position = 2)][string]$Arg2,
   [Parameter(Position = 3)][string]$Arg3,
@@ -44,6 +48,7 @@ param(
   [ValidateSet('standard', 'high')][string]$Rigour = 'standard',
   [string]$TaskId,
   [string]$Origin = 'user',
+  [string]$Status,
   [switch]$Worktree,
   [string]$Base,
   [switch]$Wait,
@@ -351,6 +356,42 @@ function Initialize-State($name) {
   return $state
 }
 
+# agents.md = sổ session bền của project: mỗi dòng một agent/session (Paseo agent id hoặc session id của CLI khác).
+function Read-AgentRows([string]$file) {
+  $lines = @(Get-Content $file -Encoding utf8)
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    $l = $lines[$i].Trim()
+    if ($l -notmatch '^\|' -or $l -match '^\|[\s|:-]+\|$' -or $l -match '\|\s*Agent ID\s*\|') { continue }
+    $c = @($l.Trim('|').Split('|') | ForEach-Object { $_.Trim() })
+    if ($c.Count -lt 8) { continue }
+    [pscustomobject]@{ Line = $i; Time = $c[0]; Name = $c[1]; Role = $c[2]; Provider = $c[3]; Model = $c[4]; Id = $c[5]; Task = $c[6]; Status = $c[7] }
+  }
+}
+
+function Format-AgentRow($r) {
+  $cells = @($r.Time, $r.Name, $r.Role, $r.Provider, $r.Model, $r.Id, $r.Task, $r.Status) | ForEach-Object {
+    $v = ([string]$_).Replace('|', '/').Trim(); if ($v) { $v } else { '-' }
+  }
+  return '| ' + ($cells -join ' | ') + ' |'
+}
+
+function Save-AgentRow([string]$file, $row) {
+  if ($null -eq $row.Line) {
+    $raw = [IO.File]::ReadAllText($file)
+    $prefix = if ($raw -and -not $raw.EndsWith("`n")) { [Environment]::NewLine } else { '' }
+    [IO.File]::AppendAllText($file, $prefix + (Format-AgentRow $row) + [Environment]::NewLine, $Utf8NoBom)
+    return
+  }
+  $lines = New-Object Collections.Generic.List[string]
+  @(Get-Content $file -Encoding utf8) | ForEach-Object { $lines.Add([string]$_) }
+  $lines[$row.Line] = Format-AgentRow $row
+  [IO.File]::WriteAllLines($file, $lines, $Utf8NoBom)
+}
+
+function New-AgentRow([string]$id, [string]$roleName, [string]$agentName, [string]$prov, [string]$mdl, [string]$task, [string]$st) {
+  return [pscustomobject]@{ Line = $null; Time = (Get-Date -Format 'yyyy-MM-dd HH:mm'); Name = $agentName; Role = $roleName; Provider = $prov; Model = $mdl; Id = $id; Task = $task; Status = $st }
+}
+
 switch ($Cmd) {
   'help' { Get-Help $PSCommandPath -Detailed | Out-String | Write-Host; break }
 
@@ -517,6 +558,63 @@ switch ($Cmd) {
     $projFilter = if ($Project) { $Project } else { $Arg1 }
     if ($projFilter) { $cliArgs += @('--label', "slp-project=$projFilter") }
     & $Paseo @cliArgs | Where-Object { $_ -match '^AGENT ID' -or $_ -match 'SLP ' }
+    if ($projFilter) { Write-Host "Sổ session (kể cả đã archive, để đọc tiếp / mở lại): .\slp.ps1 session $projFilter" }
+    break
+  }
+
+  'session' {
+    $projName = if ($Project) { $Project } else { $Arg1 }
+    $action = if ($Project) { $Arg1 } else { $Arg2 }
+    $target = if ($Project) { $Arg2 } else { $Arg3 }
+    $null = Get-ProjectPath $projName
+    $agentsFile = Join-Path (Initialize-State $projName) 'agents.md'
+    $rows = @(Read-AgentRows $agentsFile)
+    $roleGiven = $PSBoundParameters.ContainsKey('Role')
+
+    if ($action -eq 'add') {
+      $id = if ($target) { $target } else { $env:PASEO_AGENT_ID }
+      if (-not $id) { throw "Thiếu agent id (không có `$env:PASEO_AGENT_ID). Dùng: .\slp.ps1 session $projName add <agent-id> [-Role lead|supervisor|peer]" }
+      $spec = Normalize-ProviderSpec $Provider $Model
+      $row = $rows | Where-Object { $_.Id -eq $id } | Select-Object -Last 1
+      if ($row) {
+        if ($roleGiven) { $row.Role = $Role }
+        if ($Name) { $row.Name = $Name }
+        if ($spec.Provider) { $row.Provider = $spec.Provider }
+        if ($spec.Model) { $row.Model = $spec.Model }
+        if ($TaskId) { $row.Task = $TaskId }
+        $row.Status = if ($Status) { $Status } else { 'đang làm' }
+        $verb = 'Đã cập nhật'
+      }
+      else {
+        $r = if ($roleGiven) { $Role } else { 'lead' }
+        $n = if ($Name) { $Name } else { "$r-" + (Get-Date -Format 'MMdd-HHmmss') }
+        $st = if ($Status) { $Status } else { 'đang làm' }
+        $row = New-AgentRow $id $r $n $spec.Provider $spec.Model $TaskId $st
+        $verb = 'Đã đăng ký'
+      }
+      Save-AgentRow $agentsFile $row
+      Write-Host "$verb session '$($row.Name)' ($($row.Role), $id) cho '$projName' -> $agentsFile"
+      break
+    }
+
+    if ($action -eq 'set') {
+      if (-not $target -or -not $Status) { throw "Dùng: .\slp.ps1 session $projName set <agent-id|tên> -Status <đang làm|idle|archived|handed-off|...>" }
+      $hits = @($rows | Where-Object { $_.Id -eq $target -or $_.Name -eq $target })
+      if ($hits.Count -eq 0 -and $target.Length -ge 6) { $hits = @($rows | Where-Object { $_.Id.StartsWith($target) }) }
+      if (@($hits | Select-Object -ExpandProperty Id -Unique).Count -gt 1) { throw "'$target' khớp nhiều session: $(($hits | Select-Object -ExpandProperty Id -Unique) -join ', '). Dùng agent id đầy đủ." }
+      if ($hits.Count -eq 0) { throw "Không thấy session '$target' trong $agentsFile (xem: .\slp.ps1 session $projName)" }
+      $row = $hits[-1]; $row.Status = $Status
+      Save-AgentRow $agentsFile $row
+      Write-Host "Đã đặt trạng thái '$Status' cho session '$($row.Name)' ($($row.Id))."
+      break
+    }
+
+    if ($action -and $action -ne 'ls') { throw "Hành động không hợp lệ: '$action'. Dùng: .\slp.ps1 session <tên> [ls|add|set]" }
+    if ($roleGiven) { $rows = @($rows | Where-Object { $_.Role -eq $Role }) }
+    if ($Status) { $rows = @($rows | Where-Object { $_.Status -eq $Status }) }
+    if ($rows.Count -eq 0) { Write-Host "Chưa có session nào khớp trong $agentsFile. Đăng ký session hiện tại: .\slp.ps1 session $projName add -Role lead"; break }
+    Write-Host ($rows | Select-Object Time, Name, Role, Provider, Model, Id, Task, Status | Format-Table -AutoSize | Out-String -Width 4096).Trim()
+    Write-Host "Đọc tiếp: báo cáo inbox\<Tên>-report.md, handoff inbox\handoff-*.md. Mở lại: paseo send <id> --prompt-file <file> --no-wait rồi paseo wait <id> (hoặc paseo attach <id>)."
     break
   }
 
@@ -566,7 +664,10 @@ switch ($Cmd) {
     $taskRepoFile = Join-Path $state 'task-repo.txt'
     if (Test-Path $taskRepoFile) { $taskRepo = (Get-Content $taskRepoFile -Raw -Encoding utf8).Trim() }
     $taskRepoHasKnowns = Test-Path (Join-Path $taskRepo '.knowns')
-    if ($taskArg -and $taskRepoHasKnowns -and -not (Test-Path $taskArg -PathType Leaf) -and $taskArg -match '^([A-Za-z]+-)?[A-Za-z0-9]{6}$') {
+    # Chữ giao việc có thể chứa ký tự không hợp lệ cho đường dẫn (| < > " ...) hoặc wildcard ([ ] *): không được làm Test-Path ném lỗi.
+    $taskIsFile = $false
+    if ($taskArg) { try { $taskIsFile = Test-Path -LiteralPath $taskArg -PathType Leaf } catch { $taskIsFile = $false } }
+    if ($taskArg -and $taskRepoHasKnowns -and -not $taskIsFile -and $taskArg -match '^([A-Za-z]+-)?[A-Za-z0-9]{6}$') {
       Push-Location $taskRepo
       $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
       try { $null = & knowns task $taskArg --plain 2>&1; $ok = ($LASTEXITCODE -eq 0) } finally { $ErrorActionPreference = $prevEap; Pop-Location }
@@ -575,7 +676,7 @@ switch ($Cmd) {
     }
     if ($knownsTask) { }
     elseif ($taskArg) {
-      if (Test-Path $taskArg -PathType Leaf) { $taskFile = (Resolve-Path $taskArg).Path }
+      if ($taskIsFile) { $taskFile = (Resolve-Path -LiteralPath $taskArg).Path }
       else {
         $taskFile = Join-Path $inboxDir "task-$Name.md"
         $taskText = "# Task $Name ($projName)`n`n$taskArg`n"
@@ -649,7 +750,14 @@ switch ($Cmd) {
       throw "Agent $id chạy sai thư mục (cwd='$($json.cwd)', cần '$runDir'). Đã stop + archive, không giao việc."
     }
     $taskRel = if ($knownsTask) { "knowns:$knownsTask" } elseif ($taskFile) { $taskFile.Replace("$Data\", '').Replace("$Data/", '') } else { $effTaskId }
-    Add-Content (Join-Path $state 'agents.md') ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} | đang làm |" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $Name, $Role, $effProvider, $effModel, $id, $taskRel) -Encoding utf8
+    $agentsFile = Join-Path $state 'agents.md'
+    # Session gọi `slp run` từ bên trong Paseo (thường là Lead/nhạc trưởng) được ghi sổ một lần để sau này đọc tiếp / mở lại.
+    $caller = $env:PASEO_AGENT_ID
+    if ($caller -and $caller -ne $id -and -not (@(Read-AgentRows $agentsFile) | Where-Object { $_.Id -eq $caller })) {
+      Save-AgentRow $agentsFile (New-AgentRow $caller 'lead' ('lead-' + (Get-Date -Format 'MMdd-HHmmss')) '' '' 'conductor (tự ghi khi slp run)' 'đang làm')
+      Write-Host "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$projName'. Sửa bằng: .\slp.ps1 session $projName add $caller -Role <vai-trò> -Name <tên>"
+    }
+    Save-AgentRow $agentsFile (New-AgentRow $id $Role $Name $effProvider $effModel $taskRel 'đang làm')
     Write-Host "Đã tạo agent '$Name' ($effProvider$(if($effModel){"/$effModel"}), inbox=$($ib.Mode)) cho '$projName' trên Paseo: $id"
 
     if ($Wait) {

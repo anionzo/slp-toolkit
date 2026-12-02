@@ -16,6 +16,7 @@ Kho `slp-toolkit` là bộ khuôn công khai, dùng được trên **Windows, ma
 - **Dữ liệu tách khỏi bộ công cụ**: Dữ liệu điều phối (`projects.json`, `config.json`, `projects/<tên>/`) lưu ở thư mục chỉ định bởi `SLP_HOME` (mặc định `~/.slp`), không ghi vào repo bộ công cụ này.
 - **Một workspace Paseo / project**: Luôn gọi `slp run <project> ...` (không gọi `paseo run` trực tiếp từ bên trong agent Paseo vì sẽ bỏ qua `--cwd`). Mặc định agent chạy thẳng trong repo project; chỉ bật `-Worktree` / `--worktree` khi người dùng yêu cầu.
 - **Một Peer ghi code mỗi lúc**: Không xóa Peer sau khi xong — dùng `paseo archive <id>` để giữ ngữ cảnh và gọi lại bằng `paseo send` khi cần.
+- **Sổ session theo project**: Mọi session làm việc cho project được ghi ở `<SLP_HOME>/projects/<tên>/agents.md` (`slp run` tự ghi agent mới và session gọi lệnh). Lead tự đăng ký khi bắt đầu bằng `slp session <tên> add -Role lead -Name <tên>`, đổi trạng thái bằng `slp session <tên> set <id|tên> -Status archived|handed-off`, xem lại để đọc tiếp / mở lại bằng `slp session <tên>`.
 - **Không poll, luôn treo `paseo wait`**: Sau mỗi lệnh `run` hoặc `paseo send`, chạy nền `paseo wait <id>` rồi đọc báo cáo tại `<SLP_HOME>/projects/<tên>/inbox/<agent>-report.md`.
 - **Knowns (nếu project có `.knowns/`)**: Lấy docs, task, decision, memory trực tiếp từ Knowns (`knowns ... --plain`). Không tạo bản trùng, không tự chạy `knowns init` hay `knowns migrate`.
 - **Cổng duyệt của người dùng**: Dừng hỏi người dùng trước khi sửa contract, merge vào nhánh chính, xóa dữ liệu, deploy hoặc đóng task `done`.

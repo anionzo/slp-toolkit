@@ -109,7 +109,7 @@ Fill every section. Write `none` rather than omitting a section.
 ## Outgoing-session procedure
 
 1. **Choose a boundary.** Prefer: assignment launched, candidate ready for review, waiting on the user, end of batch, or a cleanly committed stopping point. Avoid mid-write.
-2. **Settle durable state.** Commit what should be committed according to the project protocol. Update Knowns task status/plan/notes and acceptance checks truthfully when the project has Knowns — otherwise update `tasks.md`/`decisions.md`. Update `agents.md` statuses.
+2. **Settle durable state.** Commit what should be committed according to the project protocol. Update Knowns task status/plan/notes and acceptance checks truthfully when the project has Knowns — otherwise update `tasks.md`/`decisions.md`. Update `agents.md` statuses with `slp session <project> set <id|name> -Status <idle|archived|handed-off>` (`--status` in `slp.sh`); mark your own session `handed-off`.
 3. **Record hazardous residue.** Name lock files, uncommitted files, local environment changes, running processes, failed commands, and exact SHAs.
 4. **Write the handoff file.** Do not say details are "in the conversation".
 5. **Transfer wakeups.** If the incoming Lead must react to Peers, state exactly which `paseo wait <id>` commands it must start.
@@ -128,7 +128,8 @@ Do not trust the handoff blindly. It is a claim to verify.
 3. Reconcile drift before acting. If the handoff and reality disagree, record the correction in the next report or `agents.md`; do not silently follow stale state.
 4. Confirm there is only one writer per scope. Archive or leave agents only according to the normal Lead rules and user gates.
 5. Start the required background `paseo wait` commands before ending the turn.
-6. If ownership, contract scope, or the next irreversible action is unclear, stop and ask the user or Lead. Do not improvise.
+6. Register yourself in the project's session ledger so a later session can find and reopen you: `slp session <project> add -Role <role> -Name <name>` (defaults to `$PASEO_AGENT_ID`; `--role`/`--name` in `slp.sh`). `slp session <project>` lists every registered session, archived ones included.
+7. If ownership, contract scope, or the next irreversible action is unclear, stop and ask the user or Lead. Do not improvise.
 
 ## Role-specific rules
 
