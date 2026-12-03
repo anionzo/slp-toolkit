@@ -8,6 +8,7 @@ import {
   MAX_DELIVERY_ATTEMPTS,
   resolveWebhookRoute,
   signHmacSha256Hex,
+  timingSafeEqualString,
   transitionTaskState,
   truncateSummary,
   verifyHmacRequest,
@@ -20,6 +21,9 @@ test("statechart allows valid lifecycle transitions and rejects forbidden ones",
   assert.equal(transitionTaskState("DELIVERED", "bot_ack"), "ACKED");
   assert.equal(transitionTaskState("TURN_ENDED", "webhook_retryable_error"), "RETRY_PENDING");
   assert.equal(transitionTaskState("RETRY_PENDING", "retry_exhausted"), "DEAD_LETTER");
+  assert.equal(transitionTaskState("TURN_ENDED", "webhook_nonretryable_error"), "DEAD_LETTER");
+  assert.equal(transitionTaskState("RETRY_PENDING", "turn_after"), "TURN_ENDED");
+  assert.equal(transitionTaskState("ACKED", "turn_after"), "TURN_ENDED");
 
   // Forbidden transitions must return null
   assert.equal(transitionTaskState("REGISTERED", "bot_ack"), null);
@@ -121,4 +125,10 @@ test("project allowlist enforces explicit list when set and allows all when empt
   assert.equal(isProjectAllowed("my-app", ""), true);
   assert.equal(isProjectAllowed("my-app", "my-app, my-api"), true);
   assert.equal(isProjectAllowed("secret-proj", "my-app, my-api"), false);
+});
+
+test("bearer-token comparison remains case-sensitive", () => {
+  assert.equal(timingSafeEqualString("Abc123", "Abc123"), true);
+  assert.equal(timingSafeEqualString("Abc123", "abc123"), false);
+  assert.equal(timingSafeEqualString("Abc123", "Abc124"), false);
 });

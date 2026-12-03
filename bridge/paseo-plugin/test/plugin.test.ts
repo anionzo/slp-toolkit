@@ -50,7 +50,7 @@ test("metaFromAgent reads metadata.slp and rejects other shapes", () => {
 test("eventId is stable for the same turn and differs by outcome", () => {
   assert.equal(eventId("a", "t1", "completed", 1), eventId("a", "t1", "completed", 999));
   assert.notEqual(eventId("a", "t1", "completed", 1), eventId("a", "t1", "failed", 1));
-  assert.equal(eventId("a", null, "completed", 5), eventId("a", null, "completed", 5));
+  assert.notEqual(eventId("a", null, "completed", 5), eventId("a", null, "completed", 5));
   assert.equal(eventId("a", "t1", "completed", 1).length, 32);
 });
 
@@ -105,5 +105,63 @@ test("turn hook writes an outbox event for SLP agents only", async () => {
   } finally {
     if (prev.cfg === undefined) delete process.env.SLP_BRIDGE_CONFIG;
     else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
+  }
+});
+
+test("sink both writes outbox and posts to worker", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-home-"));
+  const cfgPath = path.join(home, "bridge.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({ sink: "both", workerUrl: "http://worker.test", hmacSecret: "secret" }), "utf8");
+  const prev = { cfg: process.env.SLP_BRIDGE_CONFIG, fetch: globalThis.fetch };
+  const calls: string[] = [];
+  process.env.SLP_BRIDGE_CONFIG = cfgPath;
+  globalThis.fetch = async (url: any) => {
+    calls.push(String(url));
+    return { ok: true, status: 200 } as any;
+  };
+  try {
+    const server = fakeServer();
+    const dispose = contribute(server as any);
+    const meta = { ...metaFromEnv(env)!, home };
+    await server.hooks["agent.turn.after"]({ agent: { id: "a2", metadata: { slp: meta } }, turnId: "t10", outcome: { kind: "completed" } });
+    assert.equal(fs.readdirSync(path.join(home, "cloud", "outbox")).length, 1);
+    assert.deepEqual(calls, ["http://worker.test/events"]);
+    if (typeof dispose === "function") dispose();
+  } finally {
+    globalThis.fetch = prev.fetch;
+    if (prev.cfg === undefined) delete process.env.SLP_BRIDGE_CONFIG;
+    else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
+  }
+});
+
+test("sink both still posts to worker when outbox write fails", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-home-"));
+  const blockedOutbox = path.join(home, "outbox-file");
+  fs.writeFileSync(blockedOutbox, "not a directory", "utf8");
+  const cfgPath = path.join(home, "bridge.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({ sink: "both", outboxDir: blockedOutbox, workerUrl: "http://worker.test", hmacSecret: "secret" }), "utf8");
+  const prev = { cfg: process.env.SLP_BRIDGE_CONFIG, home: process.env.SLP_HOME, fetch: globalThis.fetch };
+  const calls: string[] = [];
+  process.env.SLP_BRIDGE_CONFIG = cfgPath;
+  process.env.SLP_HOME = home;
+  globalThis.fetch = async (url: any) => {
+    calls.push(String(url));
+    return { ok: true, status: 200 } as any;
+  };
+  try {
+    const server = fakeServer();
+    const dispose = contribute(server as any);
+    const meta = { ...metaFromEnv(env)!, home };
+    await server.hooks["agent.turn.after"]({ agent: { id: "a3", metadata: { slp: meta } }, turnId: "t11", outcome: { kind: "completed" } });
+    assert.deepEqual(calls, ["http://worker.test/events"]);
+    assert.equal(fs.existsSync(path.join(home, "events-hook-errors.jsonl")), true);
+    assert.equal(fs.existsSync(path.join(home, "events-failed.jsonl")), false);
+    if (typeof dispose === "function") dispose();
+  } finally {
+    globalThis.fetch = prev.fetch;
+    if (prev.cfg === undefined) delete process.env.SLP_BRIDGE_CONFIG;
+    else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
+    if (prev.home === undefined) delete process.env.SLP_HOME;
+    else process.env.SLP_HOME = prev.home;
   }
 });

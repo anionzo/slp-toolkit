@@ -70,7 +70,7 @@ Không cần gõ lại `-Provider` / `-Model` ở mỗi lần chạy. Bạn đ�
   2. Cấu hình riêng của project (`<SLP_HOME>/projects/<tên>/config.json`).
   3. Cấu hình toàn cục (`<SLP_HOME>/config.json`).
   4. Tự động dò provider đang `available` đầu tiên trên Paseo (không khóa cứng Claude).
-- **Mode mặc định an toàn theo từng provider**: `claude` → `bypassPermissions`, `antigravity` → `full-access`, còn `codex`/`opencode`/`pi`/`grok`… tự dùng `defaultMode` gốc của provider trên Paseo (có thể ghi đè bằng `-Mode` / `--mode`).
+- **Mode mặc định theo từng provider — quyền rất cao, cần hiểu trước khi dùng**: `claude` → `bypassPermissions`, `antigravity` → `full-access` để agent có thể tự chạy/test không bị chặn prompt; đây **không phải chế độ an toàn tối thiểu** và chỉ nên dùng trên repo/môi trường bạn tin cậy. Còn `codex`/`opencode`/`pi`/`grok`… tự dùng `defaultMode` gốc của provider trên Paseo. Luôn có thể siết lại bằng `-Mode` / `--mode` hoặc cấu hình `use ... --mode`.
 
 **Ví dụ (Windows PowerShell — trên macOS/Linux thay `.\slp.ps1` bằng `./slp.sh` và `-Project` bằng `--project`):**
 ```powershell

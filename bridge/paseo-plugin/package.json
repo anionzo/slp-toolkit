@@ -5,9 +5,14 @@
   "type": "module",
   "main": "index.server.ts",
   "scripts": {
-    "test": "node --test test/plugin.test.ts"
+    "test": "node --test test/plugin.test.ts",
+    "typecheck": "tsc --noEmit"
   },
   "requirements": {
     "paseo": ">=0.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
   }
 }

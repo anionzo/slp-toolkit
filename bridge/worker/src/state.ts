@@ -15,6 +15,7 @@ export type TaskState =
 
 export type DeliveryStatus =
   | "PENDING"
+  | "SENDING"
   | "DELIVERED"
   | "RETRY_PENDING"
   | "DEAD_LETTER"
@@ -27,6 +28,7 @@ export type TaskEvent =
   | "turn_after"
   | "webhook_200"
   | "webhook_retryable_error"
+  | "webhook_nonretryable_error"
   | "retry_exhausted"
   | "bot_ack";
 
@@ -68,12 +70,16 @@ const ALLOWED_TRANSITIONS: Record<TaskState, Readonly<Partial<Record<TaskEvent, 
   TURN_ENDED: {
     webhook_200: "DELIVERED",
     webhook_retryable_error: "RETRY_PENDING",
+    webhook_nonretryable_error: "DEAD_LETTER",
     retry_exhausted: "DEAD_LETTER",
+    turn_after: "TURN_ENDED",
   },
   RETRY_PENDING: {
     webhook_200: "DELIVERED",
     webhook_retryable_error: "RETRY_PENDING",
+    webhook_nonretryable_error: "DEAD_LETTER",
     retry_exhausted: "DEAD_LETTER",
+    turn_after: "TURN_ENDED",
   },
   DELIVERED: {
     bot_ack: "ACKED",
@@ -167,6 +173,15 @@ export function buildBotPayload(ev: IncomingTurnEvent, botId: string) {
     summary: truncateSummary(ev.summary),
     ts: ev.ts ?? Math.floor(Date.now() / 1000),
   };
+}
+
+export function timingSafeEqualString(a: string, b: string): boolean {
+  if (a.length === 0 || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 export function timingSafeEqualHex(a: string, b: string): boolean {
