@@ -1,6 +1,6 @@
 # Cầu nối Itsaplan ↔ SLP (cloud giao việc, Paseo chạy ở máy)
 
-Trạng thái: **thiết kế, chưa có code**. Phiên bản 3, 2026-12-03 (sửa theo hai vòng review độc lập của Grok 4.7, báo cáo `review-itsaplan-bridge` và `review-itsaplan-bridge-r2` trong inbox SLP của project `slp-toolkit`).
+Trạng thái: **thiết kế, chưa có code**. Phiên bản 3, 2026-12-03 (sửa theo hai vòng review độc lập của Grok 4.7, báo cáo `review-itsaplan-bridge` và `review-itsaplan-bridge-r2` trong inbox SLP của project `slp-toolkit`). Ghi chép nghiên cứu, quyết định đã chốt và việc tiếp theo: [`itsaplan-notes.md`](itsaplan-notes.md).
 
 ## 1. Mục tiêu và phạm vi
 

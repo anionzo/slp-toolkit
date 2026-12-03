@@ -204,7 +204,7 @@ Nếu bạn để bản chạy của bộ công cụ nằm chung trong kho đi�
   - `slp.ps1`, `slp.sh`, `slp/roles/`, `slp/templates/`, `docs/slp/`, `.agents/skills/`
   - `bridge/worker/` (chép sang thư mục deploy riêng ngoài repo công khai; giữ nguyên `database_id` nếu đã tạo D1) và `bridge/paseo-plugin/`
 - **Tuyệt đối KHÔNG ghi đè nhóm file dữ liệu riêng**:
-  - `projects.json`, `config.json`, `bridge.json`, `watch.json`
+  - `projects.json`, `config.json`, `bridge.json`, `cloud.json`, `cloud/` (outbox, state của cầu nối Itsaplan)
   - `projects/<tên>/{protocol.md, config.json, agents.md, supervisor-notes.md, task-repo.txt, inbox/}`
   - `.knowns/` (nếu kho điều phối có Knowns riêng)
 
@@ -238,6 +238,8 @@ bridge/paseo-plugin/             Paseo plugin bắt `agent.turn.after` cho mọi
 bridge/README.md                 Hướng dẫn deploy Event-Bridge miễn phí trong 5 phút
 docs/slp/README.md               Tài liệu kiến trúc, quy tắc, phân bổ model, ghi chú Windows/macOS/Linux
 docs/slp/event-bridge.md         Thiết kế kiến trúc cầu nối sự kiện (Statechart + 4 Invariants)
+docs/slp/itsaplan-bridge.md      Thiết kế cầu nối Itsaplan ↔ SLP: cloud giao việc, Paseo chạy ở máy (chưa có code)
+docs/slp/itsaplan-notes.md       Ghi chép nghiên cứu Itsaplan/MCP/Paseo, quyết định đã chốt, trạng thái, việc tiếp theo
 AGENTS.md                     Hướng dẫn chung cho mọi AI agent
 CLAUDE.md                     Hướng dẫn tương thích cho Claude Code
 .claude/settings.json         Cấu hình mẫu tùy chọn cho Claude Code (autoCompactWindow 400k, worktree từ HEAD)
