@@ -188,6 +188,17 @@ function appendDeadLetterUnsafe(record: object): void {
   }
 }
 
+
+function appendHookError(record: object): void {
+  try {
+    const logPath = path.join(slpHome(), "events-hook-errors.jsonl");
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, JSON.stringify(record) + "\n", "utf8");
+  } catch {
+    // A daemon hook must not throw.
+  }
+}
+
 function readDeadLetters(): DeadLetterRecord[] {
   try {
     const logPath = deadLetterPath();
@@ -384,7 +395,7 @@ export default function contribute(server: PluginServerContext) {
       }
       if (sink === "worker" || sink === "both") await postToWorker(cfg, event);
       if (outboxError) {
-        await appendRawDeadLetter({
+        appendHookError({
           hook: "outbox",
           agentId: agent.id,
           error: outboxError instanceof Error ? outboxError.message : String(outboxError),
@@ -392,7 +403,7 @@ export default function contribute(server: PluginServerContext) {
         });
       }
     } catch (err) {
-      await appendRawDeadLetter({ hook: "agent.turn.after", agentId: agent?.id, error: err instanceof Error ? err.message : String(err) });
+      appendHookError({ hook: "agent.turn.after", agentId: agent?.id, error: err instanceof Error ? err.message : String(err) });
     }
   });
 

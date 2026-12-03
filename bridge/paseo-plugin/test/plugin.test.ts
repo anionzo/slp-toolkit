@@ -154,6 +154,8 @@ test("sink both still posts to worker when outbox write fails", async () => {
     const meta = { ...metaFromEnv(env)!, home };
     await server.hooks["agent.turn.after"]({ agent: { id: "a3", metadata: { slp: meta } }, turnId: "t11", outcome: { kind: "completed" } });
     assert.deepEqual(calls, ["http://worker.test/events"]);
+    assert.equal(fs.existsSync(path.join(home, "events-hook-errors.jsonl")), true);
+    assert.equal(fs.existsSync(path.join(home, "events-failed.jsonl")), false);
     if (typeof dispose === "function") dispose();
   } finally {
     globalThis.fetch = prev.fetch;

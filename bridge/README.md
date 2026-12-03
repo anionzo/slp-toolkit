@@ -64,7 +64,7 @@ Kiểm tra nhanh: `curl https://slp-event-bridge.<subdomain>.workers.dev/health`
 
 **Yêu cầu với webhook Bot:** luôn dedupe theo header `x-slp-event-id`. Worker cố gắng tránh gọi trùng bằng claim/lease và backoff, nhưng không hệ phân tán nào tự bảo đảm được exactly-once khi mạng hoặc worker chết giữa chừng; `x-slp-event-id` là khoá idempotency bắt buộc ở phía nhận.
 
-**Khi mạng local lỗi:** plugin retry ngay tối đa `sendAttempts` lần (mặc định 2), sau đó giữ payload ở `~/.slp/events-failed.jsonl` và tự flush lại mỗi phút khi daemon còn chạy. File này không chứa HMAC secret nhưng có thể chứa tóm tắt báo cáo, nên cần giữ trong thư mục private của user.
+**Khi mạng local lỗi:** plugin retry ngay tối đa `sendAttempts` lần (mặc định 2), sau đó giữ payload ở `~/.slp/events-failed.jsonl` và tự flush lại mỗi phút khi daemon còn chạy. File này không chứa HMAC secret nhưng có thể chứa tóm tắt báo cáo, nên cần giữ trong thư mục private của user. Lỗi ghi outbox/hook được giữ riêng ở `~/.slp/events-hook-errors.jsonl` để không làm hỏng hàng retry của Worker.
 
 ---
 
