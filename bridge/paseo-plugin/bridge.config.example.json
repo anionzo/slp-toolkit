@@ -4,5 +4,6 @@
   "sendAllSlpAgents": true,
   "allowedProjects": [],
   "watchFile": "",
-  "timeoutMs": 8000
+  "timeoutMs": 8000,
+  "sendAttempts": 2
 }

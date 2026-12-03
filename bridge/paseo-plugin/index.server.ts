@@ -20,6 +20,7 @@ interface BridgeConfig {
   allowedProjects?: string[];
   watchFile?: string;
   timeoutMs?: number;
+  sendAttempts?: number;
 }
 
 interface TurnAfterEvent {
@@ -35,6 +36,28 @@ interface PluginServerContext {
     hookName: string,
     handler: (event: TurnAfterEvent) => Promise<void> | void,
   ) => (() => void) | void;
+}
+
+interface EventPayload {
+  event_id: string;
+  task_id: string;
+  agent_id: string;
+  project: string;
+  outcome: string;
+  origin: string;
+  report_path: string;
+  summary: string;
+  ts: number;
+}
+
+interface DeadLetterRecord {
+  ts: string | number;
+  endpoint: string;
+  status?: number;
+  body?: string;
+  error?: string;
+  payload: EventPayload;
+  attempts?: number;
 }
 
 function getSlpHome(): string {
@@ -69,17 +92,28 @@ function loadWatchIds(cfg: BridgeConfig): Set<string> {
 function readReportSummary(reportPath: string | undefined, maxChars = 1200): string {
   if (!reportPath || !fs.existsSync(reportPath)) return "(chưa có file báo cáo)";
   try {
-    const text = fs.readFileSync(reportPath, "utf8").replace(/\r\n/g, "\n").trim();
-    if (text.length <= maxChars) return text;
-    return text.slice(0, maxChars - 15).trimEnd() + "\n...[truncated]";
+    const fd = fs.openSync(reportPath, "r");
+    try {
+      const buffer = Buffer.alloc(maxChars * 4);
+      const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      const text = buffer.subarray(0, bytesRead).toString("utf8").replace(/\r\n/g, "\n").trim();
+      if (text.length <= maxChars) return text;
+      return text.slice(0, maxChars - 15).trimEnd() + "\n...[truncated]";
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return "(không đọc được file báo cáo)";
   }
 }
 
-function appendDeadLetter(record: Record<string, unknown>): void {
+function deadLetterPath(): string {
+  return path.join(getSlpHome(), "events-failed.jsonl");
+}
+
+function appendDeadLetterUnsafe(record: DeadLetterRecord): void {
   try {
-    const logPath = path.join(getSlpHome(), "events-failed.jsonl");
+    const logPath = deadLetterPath();
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     fs.appendFileSync(logPath, JSON.stringify(record) + "\n", "utf8");
   } catch {
@@ -87,10 +121,150 @@ function appendDeadLetter(record: Record<string, unknown>): void {
   }
 }
 
+function readDeadLetters(): DeadLetterRecord[] {
+  try {
+    const logPath = deadLetterPath();
+    if (!fs.existsSync(logPath)) return [];
+    return fs.readFileSync(logPath, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        try { return JSON.parse(line) as DeadLetterRecord; } catch { return null; }
+      })
+      .filter((x): x is DeadLetterRecord => Boolean(x?.payload?.event_id));
+  } catch {
+    return [];
+  }
+}
+
+function writeDeadLetters(records: DeadLetterRecord[]): void {
+  try {
+    const logPath = deadLetterPath();
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    if (records.length === 0) {
+      fs.rmSync(logPath, { force: true });
+      return;
+    }
+    const tmp = `${logPath}.tmp`;
+    fs.writeFileSync(tmp, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    fs.renameSync(tmp, logPath);
+  } catch {
+    // never throw inside daemon hook
+  }
+}
+
+let deadLetterQueue: Promise<void> = Promise.resolve();
+
+async function withDeadLetterLock<T>(fn: () => T | Promise<T>): Promise<T> {
+  const run = deadLetterQueue.then(fn);
+  deadLetterQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function appendDeadLetter(record: DeadLetterRecord): Promise<void> {
+  await withDeadLetterLock(() => appendDeadLetterUnsafe(record));
+}
+
+function endpointFor(cfg: BridgeConfig): string {
+  return `${cfg.workerUrl.replace(/\/+$/, "")}/events`;
+}
+
+async function sendPayload(cfg: BridgeConfig, payload: EventPayload): Promise<{ ok: boolean; status?: number; body?: string; error?: string }> {
+  payload.ts = Math.floor(Date.now() / 1000);
+  const rawBody = JSON.stringify(payload);
+  const ts = String(payload.ts);
+  const sig = crypto
+    .createHmac("sha256", cfg.hmacSecret)
+    .update(`${ts}.${rawBody}`)
+    .digest("hex");
+
+  const endpoint = endpointFor(cfg);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), cfg.timeoutMs ?? 8000);
+
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "x-slp-timestamp": ts,
+        "x-slp-signature": `sha256=${sig}`,
+      },
+      body: rawBody,
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      return { ok: false, status: resp.status, body: body.slice(0, 200) };
+    }
+    return { ok: true, status: resp.status };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendPayloadWithRetries(cfg: BridgeConfig, payload: EventPayload): Promise<{ ok: boolean; status?: number; body?: string; error?: string }> {
+  const maxAttempts = Math.max(1, cfg.sendAttempts ?? 2);
+  let last: { ok: boolean; status?: number; body?: string; error?: string } = { ok: false, error: "not_sent" };
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    last = await sendPayload(cfg, payload);
+    if (last.ok) return last;
+    if (attempt < maxAttempts) await sleep(250 * attempt);
+  }
+  return last;
+}
+
+let flushingDeadLetters = false;
+
+async function flushDeadLetters(cfg: BridgeConfig, limit = 20): Promise<void> {
+  if (flushingDeadLetters) return;
+  flushingDeadLetters = true;
+  try {
+    await withDeadLetterLock(async () => {
+      const records = readDeadLetters();
+      if (records.length === 0) return;
+      const batch = records.slice(0, limit);
+      const rest = records.slice(limit);
+      const keep: DeadLetterRecord[] = [];
+
+      for (const rec of batch) {
+        const result = await sendPayload(cfg, rec.payload);
+        if (!result.ok) {
+          keep.push({
+            ...rec,
+            ts: Math.floor(Date.now() / 1000),
+            status: result.status,
+            body: result.body,
+            error: result.error,
+            attempts: (rec.attempts || 0) + 1,
+          });
+        }
+      }
+      writeDeadLetters([...rest, ...keep]);
+    });
+  } finally {
+    flushingDeadLetters = false;
+  }
+}
+
 export default function contribute(server: PluginServerContext) {
-  return server.addHook("agent.turn.after", async (event: TurnAfterEvent) => {
+  const flushTimer = setInterval(() => {
+    const cfg = loadConfig();
+    if (cfg) void flushDeadLetters(cfg);
+  }, 60_000);
+  flushTimer.unref?.();
+
+  const disposeHook = server.addHook("agent.turn.after", async (event: TurnAfterEvent) => {
     const cfg = loadConfig();
     if (!cfg) return;
+
+    await flushDeadLetters(cfg).catch(() => undefined);
 
     const agentId = event.agentId || event.agent?.id || "";
     const labels: Record<string, string> = {
@@ -119,14 +293,15 @@ export default function contribute(server: PluginServerContext) {
         ? event.outcome
         : event.outcome?.kind || "completed";
 
-    const turnKey = event.turnId || String(Math.floor(Date.now() / 1000));
+    // turnId is stable when Paseo provides it; random UUID prevents same-second collisions otherwise.
+    const turnKey = event.turnId || crypto.randomUUID();
     const eventId = crypto
       .createHash("sha256")
       .update(`${agentId}:${turnKey}:${outcome}`)
       .digest("hex")
       .slice(0, 32);
 
-    const payload = {
+    const payload: EventPayload = {
       event_id: eventId,
       task_id: taskId || `slp-${agentId.slice(0, 8)}`,
       agent_id: agentId,
@@ -138,41 +313,22 @@ export default function contribute(server: PluginServerContext) {
       ts: Math.floor(Date.now() / 1000),
     };
 
-    const rawBody = JSON.stringify(payload);
-    const ts = String(payload.ts);
-    const sig = crypto
-      .createHmac("sha256", cfg.hmacSecret)
-      .update(`${ts}.${rawBody}`)
-      .digest("hex");
-
-    const endpoint = `${cfg.workerUrl.replace(/\/+$/, "")}/events`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), cfg.timeoutMs ?? 8000);
-
-    try {
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "x-slp-timestamp": ts,
-          "x-slp-signature": `sha256=${sig}`,
-        },
-        body: rawBody,
-        signal: controller.signal,
-      });
-      if (!resp.ok) {
-        const body = await resp.text().catch(() => "");
-        appendDeadLetter({ ts, endpoint, status: resp.status, body: body.slice(0, 200), payload });
-      }
-    } catch (err) {
-      appendDeadLetter({
-        ts,
-        endpoint,
-        error: err instanceof Error ? err.message : String(err),
+    const result = await sendPayloadWithRetries(cfg, payload);
+    if (!result.ok) {
+      await appendDeadLetter({
+        ts: Math.floor(Date.now() / 1000),
+        endpoint: endpointFor(cfg),
+        status: result.status,
+        body: result.body,
+        error: result.error,
         payload,
+        attempts: 1,
       });
-    } finally {
-      clearTimeout(timer);
     }
   });
+
+  return () => {
+    clearInterval(flushTimer);
+    if (typeof disposeHook === "function") disposeHook();
+  };
 }

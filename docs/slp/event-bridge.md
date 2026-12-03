@@ -43,30 +43,34 @@ Trạng thái: **đã có sẵn mã nguồn triển khai tại [`bridge/`](../..
 Hai bảng tối giản:
 ```sql
 CREATE TABLE tasks (
-  task_id TEXT PRIMARY KEY,
-  agent_id TEXT,
   project TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  agent_id TEXT,
   bot_id TEXT NOT NULL,
   origin TEXT NOT NULL,
   state TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
+  current_event_id TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project, task_id)
 );
 
 CREATE TABLE events (
   event_id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
   task_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
   delivery_status TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER,
+  claimed_at INTEGER,
   created_at INTEGER NOT NULL
 );
 ```
 Xử lý tại `POST /events`:
 1. Xác thực HMAC-SHA256 + kiểm tra timestamp (chống replay, lệch < 5 phút).
-2. **Idempotency nguyên tử**: `INSERT OR IGNORE INTO events(...)` — nếu `changes == 0` thì trả `200 {dedup: true}` ngay (0 gọi Bot, 0 tốn token).
+2. **Dedup ingress nguyên tử**: `INSERT OR IGNORE INTO events(...)` — nếu `changes == 0` thì trả `200 {dedup: true}` ngay (0 gọi Bot, 0 tốn token).
 3. **Loop guard**: kiểm tra `origin` (chặn đệ quy vô hạn khi lượt do chính Bot kích hoạt).
-4. **Task correlation**: tra `tasks` theo `task_id` / `agent_id` → lấy URL & Bearer key của đúng Bot từ Cloudflare Worker Secrets (`wrangler secret put`).
-5. POST payload gọn (< 2 KB) sang Webhook của Bot; nếu nhận `429`/`5xx`, chuyển sang `RETRY_PENDING` để retry có backoff.
+4. **Strict project + task correlation**: tra `tasks` theo `(project, task_id)`; fallback theo `(project, agent_id)` chỉ khi đúng một bản ghi khớp. Không bao giờ cho task cùng ID ở project khác dùng chung correlation.
+5. Claim event sang `SENDING` rồi POST payload gọn (< 2 KB) sang Webhook của Bot; nếu nhận `429`/`5xx`, chuyển sang `RETRY_PENDING` để retry có backoff. Cron cũng quét `PENDING`/`SENDING` bị kẹt quá 10 phút để khôi phục sau worker crash.
 
 ### Mảnh 3 — Statechart & 4 bất biến (áp dụng `ky-thuat-thiet-ke-kiem-chung`)
 ```mermaid
@@ -80,8 +84,8 @@ stateDiagram-v2
     RETRY_PENDING --> DEAD_LETTER: retry_failed [attempts >= 3]
     DELIVERED --> ACKED: bot_ack
 ```
-1. **At-most-once delivery per `event_id`**: 1 sự kiện không bao giờ đánh thức Bot 2 lần.
-2. **Strict correlation**: kết quả task nào chỉ quay về đúng Bot đã đăng ký task đó.
+1. **Effectively-once tại điểm nhận**: bridge cố gắng gọi ít nhất một lần và tránh duplicate bằng claim/lease, nhưng Bot bắt buộc phải dedupe `x-slp-event-id` vì exactly-once tuyệt đối là không khả thi khi mạng/worker chết giữa chừng.
+2. **Strict correlation**: kết quả task nào chỉ quay về đúng Bot đã đăng ký `(project, task_id)` đó.
 3. **Loop-free**: có `origin=bot:<cmd_id>` và giới hạn số lần retry (`attempts <= 3`).
 4. **Payload chỉ là dữ liệu, không phải lệnh**: giữ nguyên cổng duyệt người dùng của SLP (merge, deploy, xóa dữ liệu, đóng `done`).
 

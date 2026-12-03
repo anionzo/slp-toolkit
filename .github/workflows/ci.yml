@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            bridge/worker/package-lock.json
+            bridge/paseo-plugin/package-lock.json
+
+      - name: Check Bash syntax
+        run: bash -n slp.sh
+
+      - name: Validate D1 schema and correlation constraints
+        run: python3 bridge/worker/test/schema.test.py
+
+      - name: Install, typecheck, and test worker
+        working-directory: bridge/worker
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run test:integration
+
+      - name: Install and typecheck Paseo plugin
+        working-directory: bridge/paseo-plugin
+        run: |
+          npm ci
+          npm run typecheck

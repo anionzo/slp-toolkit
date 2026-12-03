@@ -4,9 +4,9 @@ Cầu nối sự kiện **0 đồng ($0/tháng)** chạy trên **Cloudflare Free
 
 ## Thành phần
 - `bridge/worker/`: Cloudflare Worker + D1 SQLite
-  - `schema.sql`: 2 bảng `tasks` (task correlation) và `events` (`event_id PRIMARY KEY` chống trùng nguyên tử).
+  - `schema.sql`: 2 bảng `tasks` (`PRIMARY KEY(project, task_id)` để tách project) và `events` (`event_id PRIMARY KEY` chống trùng nguyên tử).
   - `src/state.ts`: Statechart thuần, kiểm HMAC-SHA256 + chống replay (±5 phút), loop guard (`origin=bot:*`), strict correlation, retry backoff tối đa 3 lần, payload `data_only_not_command` (< 2 KB).
-  - `src/index.ts`: Endpoint `/health`, `/tasks/register`, `/tasks/:id`, `/events` + Cron `*/5 * * * *` tự retry khi Bot trả `429`/`5xx`.
+  - `src/index.ts`: Endpoint `/health`, `/tasks/register`, `/tasks/<project>/<task_id>`, `/events` + Cron `*/5 * * * *` tự retry khi Bot trả `429`/`5xx` hoặc event bị kẹt `PENDING`/`SENDING`.
   - `test/state.test.ts`: Kiểm thử tự động (chạy bằng `node --test`, không cần cài thêm thư viện).
 - `bridge/paseo-plugin/`: Plugin Paseo (`>= 0.14`) lắng nghe `agent.turn.after` cho **mọi provider** (Claude, Antigravity `agy`, Codex, OpenCode, Pi, Grok), đọc sẵn 4 nhãn `slp-project`, `slp-task`, `slp-origin`, `slp-report`, ký HMAC và đẩy lên Worker.
 
@@ -26,12 +26,17 @@ Chép `database_id` vừa in ra vào `bridge/worker/wrangler.toml`, sau đó kh�
 npm run db:init
 ```
 
+Nếu bạn đã deploy bản v1 trước khi schema đổi sang composite key `(project, task_id)`, chạy migration một lần thay vì `db:init`:
+```bash
+npm run db:migrate:v2
+```
+
 ### Bước 2: Đặt Secrets trên Cloudflare (không lưu key trong repo)
 ```bash
 # 1. Chuỗi bí mật chung để máy local (Paseo plugin) ký HMAC
 npx wrangler secret put SLP_HMAC_SECRET
 
-# 2. Bearer token để Bot gọi /tasks/register và /tasks/:id
+# 2. Bearer token để Bot gọi /tasks/register và /tasks/<project>/<task_id>
 npx wrangler secret put BRIDGE_API_TOKEN
 
 # 3. Bản đồ bot_id -> Webhook URL + token (có thể khai báo nhiều Bot + key "default")
@@ -57,10 +62,20 @@ Kiểm tra nhanh: `curl https://slp-event-bridge.<subdomain>.workers.dev/health`
 2. Cài/nạp plugin trong thư mục `bridge/paseo-plugin/` vào Paseo daemon theo tài liệu plugin của phiên bản Paseo bạn đang dùng (`paseo plugin --help`).
 3. Từ giờ, mỗi khi bạn chạy `slp.ps1 run` hoặc `slp.sh run` (dù `inboxMode` là `home` hay `local`), agent đã có sẵn đủ nhãn `slp-project`, `slp-task`, `slp-origin`, `slp-report` — khi agent xong lượt, plugin tự ký HMAC gửi tóm tắt về đúng Bot!
 
+**Yêu cầu với webhook Bot:** luôn dedupe theo header `x-slp-event-id`. Worker cố gắng tránh gọi trùng bằng claim/lease và backoff, nhưng không hệ phân tán nào tự bảo đảm được exactly-once khi mạng hoặc worker chết giữa chừng; `x-slp-event-id` là khoá idempotency bắt buộc ở phía nhận.
+
+**Khi mạng local lỗi:** plugin retry ngay tối đa `sendAttempts` lần (mặc định 2), sau đó giữ payload ở `~/.slp/events-failed.jsonl` và tự flush lại mỗi phút khi daemon còn chạy. File này không chứa HMAC secret nhưng có thể chứa tóm tắt báo cáo, nên cần giữ trong thư mục private của user.
+
 ---
 
 ## Kiểm thử cục bộ (không cần tài khoản Cloudflare)
 ```bash
 cd bridge/worker
-node --test test/state.test.ts
+npm install
+npm run typecheck
+npm test
+
+cd ../paseo-plugin
+npm install
+npm run typecheck
 ```

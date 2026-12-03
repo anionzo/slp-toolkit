@@ -4,6 +4,13 @@
   "description": "Paseo daemon plugin: pushes signed agent.turn.after summaries to SLP Cloudflare Worker Event-Bridge for all providers.",
   "type": "module",
   "main": "index.server.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
+  },
   "requirements": {
     "paseo": ">=0.14.0"
   }
