@@ -1,11 +1,17 @@
 /**
- * Paseo Daemon Plugin for SLP Event-Bridge (Paseo >= 0.14).
+ * Paseo daemon plugin for SLP (Paseo >= 0.18).
  *
- * Hooks `agent.turn.after` across ALL providers (Claude, Antigravity/agy, Codex,
- * OpenCode, Pi, Grok...) and sends a signed, compact (< 2 KB) event payload to
- * the Cloudflare Worker `/events` endpoint.
+ * Hook payloads carry no labels, only `agent.metadata`. `slp run` passes its correlation data
+ * as `--env SLP_*`; `agent.create.before` copies those values into `metadata["slp"]`, and
+ * `agent.turn.after` reads them back for every provider.
+ *
+ * Sinks (config `sink`):
+ * - "outbox" (default): write one JSON file per event to <SLP_HOME>/cloud/outbox/. No network
+ *   call inside the daemon hook; bridge/itsaplan sends the events.
+ * - "worker": sign the event and POST it to the Cloudflare Worker `/events` (bridge/worker).
  *
  * Config path: $SLP_BRIDGE_CONFIG, or $SLP_HOME/bridge.json, or ~/.slp/bridge.json.
+ * Without a config file the plugin uses the outbox sink for SLP agents.
  */
 
 import crypto from "node:crypto";
@@ -14,41 +20,120 @@ import os from "node:os";
 import path from "node:path";
 
 interface BridgeConfig {
-  workerUrl: string;
-  hmacSecret: string;
-  sendAllSlpAgents?: boolean;
+  sink?: "outbox" | "worker";
+  outboxDir?: string;
+  workerUrl?: string;
+  hmacSecret?: string;
   allowedProjects?: string[];
-  watchFile?: string;
   timeoutMs?: number;
   sendAttempts?: number;
 }
 
-interface TurnAfterEvent {
-  agentId?: string;
-  agent?: { id?: string; labels?: Record<string, string>; cwd?: string };
-  labels?: Record<string, string>;
-  turnId?: string;
-  outcome?: { kind?: string } | string;
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+interface HookAgent {
+  id: string;
+  provider?: string;
+  cwd?: string;
+  title?: string | null;
+  metadata?: Record<string, JsonValue>;
+}
+
+type TurnOutcome =
+  | { kind: "completed" }
+  | { kind: "failed"; error?: { message?: string; code?: string } }
+  | { kind: "canceled"; reason?: string };
+
+interface CreateRequest {
+  config?: unknown;
+  env?: Record<string, string>;
+  metadata?: Record<string, JsonValue>;
+  workspaceId?: string | null;
 }
 
 interface PluginServerContext {
-  addHook: (
-    hookName: string,
-    handler: (event: TurnAfterEvent) => Promise<void> | void,
-  ) => (() => void) | void;
+  addHook(name: "agent.create.before", handler: (e: { request: CreateRequest }) => Promise<CreateRequest | undefined>): (() => void) | void;
+  addHook(name: "agent.turn.after", handler: (e: { agent: HookAgent; turnId: string | null; outcome: TurnOutcome }) => Promise<void>): (() => void) | void;
 }
 
-interface EventPayload {
-  event_id: string;
-  task_id: string;
-  agent_id: string;
+export interface SlpMeta {
   project: string;
-  outcome: string;
+  role: string;
+  name: string;
+  task: string;
   origin: string;
-  report_path: string;
-  summary: string;
-  ts: number;
+  report: string;
+  // The SLP_HOME of the `slp run` that made the agent. The daemon may run with another one.
+  home: string;
 }
+
+const ENV_KEYS: Record<keyof SlpMeta, string> = {
+  project: "SLP_PROJECT",
+  role: "SLP_ROLE",
+  name: "SLP_NAME",
+  task: "SLP_TASK",
+  origin: "SLP_ORIGIN",
+  report: "SLP_REPORT",
+  home: "SLP_HOME",
+};
+
+function slpHome(): string {
+  return process.env.SLP_HOME || path.join(os.homedir(), ".slp");
+}
+
+function loadConfig(): BridgeConfig {
+  const cfgPath = process.env.SLP_BRIDGE_CONFIG || path.join(slpHome(), "bridge.json");
+  try {
+    return JSON.parse(fs.readFileSync(cfgPath, "utf8")) as BridgeConfig;
+  } catch {
+    return {};
+  }
+}
+
+// The SLP correlation values from the env `slp run` passed, or null for a non-SLP agent.
+export function metaFromEnv(env: Record<string, string> | undefined): SlpMeta | null {
+  if (!env || !env.SLP_PROJECT) return null;
+  const meta = {} as SlpMeta;
+  for (const [key, envKey] of Object.entries(ENV_KEYS)) meta[key as keyof SlpMeta] = env[envKey] ?? "";
+  return meta;
+}
+
+export function metaFromAgent(agent: HookAgent): SlpMeta | null {
+  const raw = agent.metadata?.slp;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, JsonValue>;
+  if (typeof obj.project !== "string" || !obj.project) return null;
+  const meta = {} as SlpMeta;
+  for (const key of Object.keys(ENV_KEYS)) meta[key as keyof SlpMeta] = typeof obj[key] === "string" ? (obj[key] as string) : "";
+  return meta;
+}
+
+// turnId is stable when Paseo provides it; a random UUID prevents same-second collisions otherwise.
+export function eventId(agentId: string, turnId: string | null, outcome: string, nowSec: number): string {
+  const key = turnId || `${nowSec}:${crypto.randomUUID()}`;
+  return crypto.createHash("sha256").update(`${agentId}:${key}:${outcome}`).digest("hex").slice(0, 32);
+}
+
+export function buildEvent(agent: HookAgent, meta: SlpMeta, turnId: string | null, outcome: TurnOutcome, nowSec: number) {
+  const kind = outcome?.kind ?? "completed";
+  return {
+    event_id: eventId(agent.id, turnId, kind, nowSec),
+    agent_id: agent.id,
+    turn_id: turnId,
+    outcome: kind,
+    error: kind === "failed" ? (outcome as { error?: { message?: string } }).error?.message ?? null : null,
+    project: meta.project,
+    role: meta.role,
+    name: meta.name,
+    task_id: meta.task,
+    origin: meta.origin,
+    report_path: meta.report,
+    cwd: agent.cwd ?? null,
+    ts: nowSec,
+  };
+}
+
+type WorkerPayload = ReturnType<typeof buildEvent> & { summary: string };
 
 interface DeadLetterRecord {
   ts: string | number;
@@ -56,40 +141,22 @@ interface DeadLetterRecord {
   status?: number;
   body?: string;
   error?: string;
-  payload: EventPayload;
+  payload: WorkerPayload;
   attempts?: number;
 }
 
-function getSlpHome(): string {
-  return process.env.SLP_HOME || path.join(os.homedir(), ".slp");
+// Write to a temp name, then rename, so a reader never sees half a file.
+export function writeOutbox(dir: string, event: { event_id: string }): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${event.event_id}.json`);
+  if (fs.existsSync(file)) return file;
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(event), "utf8");
+  fs.renameSync(tmp, file);
+  return file;
 }
 
-function loadConfig(): BridgeConfig | null {
-  const cfgPath = process.env.SLP_BRIDGE_CONFIG || path.join(getSlpHome(), "bridge.json");
-  if (!fs.existsSync(cfgPath)) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as BridgeConfig;
-    if (!parsed.workerUrl || !parsed.hmacSecret) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function loadWatchIds(cfg: BridgeConfig): Set<string> {
-  const wf = cfg.watchFile || path.join(getSlpHome(), "watch.json");
-  if (!fs.existsSync(wf)) return new Set();
-  try {
-    const raw = JSON.parse(fs.readFileSync(wf, "utf8"));
-    if (Array.isArray(raw)) return new Set(raw.map(String));
-    if (raw && typeof raw === "object") return new Set(Object.keys(raw));
-  } catch {
-    // ignore malformed watch file
-  }
-  return new Set();
-}
-
-function readReportSummary(reportPath: string | undefined, maxChars = 1200): string {
+function readReportSummary(reportPath: string, maxChars = 1200): string {
   if (!reportPath || !fs.existsSync(reportPath)) return "(chưa có file báo cáo)";
   try {
     const fd = fs.openSync(reportPath, "r");
@@ -97,8 +164,7 @@ function readReportSummary(reportPath: string | undefined, maxChars = 1200): str
       const buffer = Buffer.alloc(maxChars * 4);
       const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
       const text = buffer.subarray(0, bytesRead).toString("utf8").replace(/\r\n/g, "\n").trim();
-      if (text.length <= maxChars) return text;
-      return text.slice(0, maxChars - 15).trimEnd() + "\n...[truncated]";
+      return text.length <= maxChars ? text : text.slice(0, maxChars - 15).trimEnd() + "\n...[truncated]";
     } finally {
       fs.closeSync(fd);
     }
@@ -108,16 +174,16 @@ function readReportSummary(reportPath: string | undefined, maxChars = 1200): str
 }
 
 function deadLetterPath(): string {
-  return path.join(getSlpHome(), "events-failed.jsonl");
+  return path.join(slpHome(), "events-failed.jsonl");
 }
 
-function appendDeadLetterUnsafe(record: DeadLetterRecord): void {
+function appendDeadLetterUnsafe(record: object): void {
   try {
     const logPath = deadLetterPath();
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     fs.appendFileSync(logPath, JSON.stringify(record) + "\n", "utf8");
   } catch {
-    // never throw inside daemon hook
+    // A daemon hook must not throw.
   }
 }
 
@@ -131,7 +197,7 @@ function readDeadLetters(): DeadLetterRecord[] {
       .map((line) => {
         try { return JSON.parse(line) as DeadLetterRecord; } catch { return null; }
       })
-      .filter((x): x is DeadLetterRecord => Boolean(x?.payload?.event_id));
+      .filter((x): x is DeadLetterRecord => Boolean(x?.payload?.event_id && x.endpoint));
   } catch {
     return [];
   }
@@ -149,7 +215,7 @@ function writeDeadLetters(records: DeadLetterRecord[]): void {
     fs.writeFileSync(tmp, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
     fs.renameSync(tmp, logPath);
   } catch {
-    // never throw inside daemon hook
+    // A daemon hook must not throw.
   }
 }
 
@@ -161,35 +227,38 @@ async function withDeadLetterLock<T>(fn: () => T | Promise<T>): Promise<T> {
   return run;
 }
 
-async function appendDeadLetter(record: DeadLetterRecord): Promise<void> {
+async function appendRawDeadLetter(record: object): Promise<void> {
   await withDeadLetterLock(() => appendDeadLetterUnsafe(record));
 }
 
-function endpointFor(cfg: BridgeConfig): string {
-  return `${cfg.workerUrl.replace(/\/+$/, "")}/events`;
+async function appendDeadLetter(record: DeadLetterRecord): Promise<void> {
+  await appendRawDeadLetter(record);
 }
 
-async function sendPayload(cfg: BridgeConfig, payload: EventPayload): Promise<{ ok: boolean; status?: number; body?: string; error?: string }> {
+function endpointFor(cfg: BridgeConfig): string {
+  return `${(cfg.workerUrl || "").replace(/\/+$/, "")}/events`;
+}
+
+function projectAllowed(cfg: BridgeConfig, project: string): boolean {
+  return !cfg.allowedProjects?.length || cfg.allowedProjects.some((p) => p.toLowerCase() === project.toLowerCase());
+}
+
+async function sendPayload(
+  cfg: BridgeConfig,
+  payload: WorkerPayload,
+  endpoint: string,
+): Promise<{ ok: boolean; status?: number; body?: string; error?: string }> {
   payload.ts = Math.floor(Date.now() / 1000);
   const rawBody = JSON.stringify(payload);
   const ts = String(payload.ts);
-  const sig = crypto
-    .createHmac("sha256", cfg.hmacSecret)
-    .update(`${ts}.${rawBody}`)
-    .digest("hex");
-
-  const endpoint = endpointFor(cfg);
+  const sig = crypto.createHmac("sha256", cfg.hmacSecret || "").update(`${ts}.${rawBody}`).digest("hex");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs ?? 8000);
 
   try {
     const resp = await fetch(endpoint, {
       method: "POST",
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-slp-timestamp": ts,
-        "x-slp-signature": `sha256=${sig}`,
-      },
+      headers: { "content-type": "application/json; charset=utf-8", "x-slp-timestamp": ts, "x-slp-signature": `sha256=${sig}` },
       body: rawBody,
       signal: controller.signal,
     });
@@ -209,11 +278,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function sendPayloadWithRetries(cfg: BridgeConfig, payload: EventPayload): Promise<{ ok: boolean; status?: number; body?: string; error?: string }> {
+async function sendPayloadWithRetries(cfg: BridgeConfig, payload: WorkerPayload, endpoint: string) {
   const maxAttempts = Math.max(1, cfg.sendAttempts ?? 2);
   let last: { ok: boolean; status?: number; body?: string; error?: string } = { ok: false, error: "not_sent" };
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    last = await sendPayload(cfg, payload);
+    last = await sendPayload(cfg, payload, endpoint);
     if (last.ok) return last;
     if (attempt < maxAttempts) await sleep(250 * attempt);
   }
@@ -232,9 +301,15 @@ async function flushDeadLetters(cfg: BridgeConfig, limit = 20): Promise<void> {
       const batch = records.slice(0, limit);
       const rest = records.slice(limit);
       const keep: DeadLetterRecord[] = [];
+      const currentEndpoint = endpointFor(cfg);
 
       for (const rec of batch) {
-        const result = await sendPayload(cfg, rec.payload);
+        // Never forward an old report to a different destination or a now-excluded project.
+        if (rec.endpoint !== currentEndpoint || !projectAllowed(cfg, rec.payload.project)) {
+          keep.push(rec);
+          continue;
+        }
+        const result = await sendPayload(cfg, rec.payload, rec.endpoint);
         if (!result.ok) {
           keep.push({
             ...rec,
@@ -253,82 +328,60 @@ async function flushDeadLetters(cfg: BridgeConfig, limit = 20): Promise<void> {
   }
 }
 
+async function postToWorker(cfg: BridgeConfig, event: ReturnType<typeof buildEvent>): Promise<void> {
+  if (!cfg.workerUrl || !cfg.hmacSecret) return;
+  const payload: WorkerPayload = { ...event, summary: readReportSummary(event.report_path) };
+  const endpoint = endpointFor(cfg);
+  const result = await sendPayloadWithRetries(cfg, payload, endpoint);
+  if (!result.ok) {
+    await appendDeadLetter({
+      ts: Math.floor(Date.now() / 1000),
+      endpoint,
+      status: result.status,
+      body: result.body,
+      error: result.error,
+      payload,
+      attempts: 1,
+    });
+  }
+}
+
 export default function contribute(server: PluginServerContext) {
   const flushTimer = setInterval(() => {
     const cfg = loadConfig();
-    if (cfg) void flushDeadLetters(cfg);
+    if (cfg.sink === "worker") void flushDeadLetters(cfg);
   }, 60_000);
   flushTimer.unref?.();
 
-  const disposeHook = server.addHook("agent.turn.after", async (event: TurnAfterEvent) => {
-    const cfg = loadConfig();
-    if (!cfg) return;
-
-    await flushDeadLetters(cfg).catch(() => undefined);
-
-    const agentId = event.agentId || event.agent?.id || "";
-    const labels: Record<string, string> = {
-      ...(event.agent?.labels || {}),
-      ...(event.labels || {}),
-    };
-
-    const project = labels["slp-project"] || "";
-    const taskId = labels["slp-task"] || "";
-    const origin = labels["slp-origin"] || "user";
-    const reportPath = labels["slp-report"] || "";
-
-    // Ignore non-SLP agents unless explicitly listed in watch.json
-    const watched = loadWatchIds(cfg);
-    const isSlpAgent = Boolean(labels["slp"] && project);
-    const shouldSend = watched.has(agentId) || (cfg.sendAllSlpAgents !== false && isSlpAgent);
-    if (!shouldSend || !agentId) return;
-
-    if (cfg.allowedProjects && cfg.allowedProjects.length > 0 && project) {
-      const allowed = new Set(cfg.allowedProjects.map((p) => p.toLowerCase()));
-      if (!allowed.has(project.toLowerCase())) return;
+  const removeCreate = server.addHook("agent.create.before", async ({ request }) => {
+    try {
+      const meta = metaFromEnv(request.env);
+      if (!meta) return undefined;
+      return { ...request, metadata: { ...(request.metadata ?? {}), slp: { ...meta } } };
+    } catch {
+      // A throw here would fail the agent creation.
+      return undefined;
     }
+  });
 
-    const outcome =
-      typeof event.outcome === "string"
-        ? event.outcome
-        : event.outcome?.kind || "completed";
-
-    // turnId is stable when Paseo provides it; random UUID prevents same-second collisions otherwise.
-    const turnKey = event.turnId || crypto.randomUUID();
-    const eventId = crypto
-      .createHash("sha256")
-      .update(`${agentId}:${turnKey}:${outcome}`)
-      .digest("hex")
-      .slice(0, 32);
-
-    const payload: EventPayload = {
-      event_id: eventId,
-      task_id: taskId || `slp-${agentId.slice(0, 8)}`,
-      agent_id: agentId,
-      project: project || "unknown",
-      outcome,
-      origin,
-      report_path: reportPath,
-      summary: readReportSummary(reportPath),
-      ts: Math.floor(Date.now() / 1000),
-    };
-
-    const result = await sendPayloadWithRetries(cfg, payload);
-    if (!result.ok) {
-      await appendDeadLetter({
-        ts: Math.floor(Date.now() / 1000),
-        endpoint: endpointFor(cfg),
-        status: result.status,
-        body: result.body,
-        error: result.error,
-        payload,
-        attempts: 1,
-      });
+  const removeTurn = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
+    try {
+      const meta = metaFromAgent(agent);
+      if (!meta) return;
+      const cfg = loadConfig();
+      if (!projectAllowed(cfg, meta.project)) return;
+      if (cfg.sink === "worker") await flushDeadLetters(cfg).catch(() => undefined);
+      const event = buildEvent(agent, meta, turnId, outcome, Math.floor(Date.now() / 1000));
+      if (cfg.sink === "worker") await postToWorker(cfg, event);
+      else writeOutbox(cfg.outboxDir || path.join(meta.home || slpHome(), "cloud", "outbox"), event);
+    } catch (err) {
+      await appendRawDeadLetter({ hook: "agent.turn.after", agentId: agent?.id, error: err instanceof Error ? err.message : String(err) });
     }
   });
 
   return () => {
     clearInterval(flushTimer);
-    if (typeof disposeHook === "function") disposeHook();
+    if (typeof removeCreate === "function") removeCreate();
+    if (typeof removeTurn === "function") removeTurn();
   };
 }

@@ -55,6 +55,7 @@ Tùy chọn cho run:
   --worktree [--base <nhánh>]      Dùng 1 worktree dùng chung do Paseo quản lý (chỉ khi cần)
   --wait                           Chờ xong rồi in báo cáo
   --dry-run                        Chỉ in lệnh, không tạo agent
+  --json                           In đúng một dòng JSON {agentId, name, cwd, reportPath, ...} cho máy đọc (vd. bridge/itsaplan)
 
 Biến môi trường:
   SLP_HOME                         Thư mục dữ liệu SLP (mặc định: ~/.slp)
@@ -268,6 +269,13 @@ elif op == "ws_find_wt":
 elif op == "json_fields":
     obj = parse_mixed_json(sys.stdin.read(), "{") or {}
     print("|".join(str(obj.get(k, "") or "") for k in sys.argv[2:]))
+elif op == "json_obj":
+    kv = sys.argv[2:]
+    obj = {}
+    for i in range(0, len(kv) - 1, 2):
+        k, v = kv[i], kv[i + 1]
+        obj[k] = (v == "true") if k == "dryRun" else (v if v != "" else None)
+    print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 ' "$@"
   else
     node -e '
@@ -382,6 +390,13 @@ if (op === "norm") {
 } else if (op === "json_fields") {
   const obj = parseMixed(stdin, "{") || {};
   console.log(args.slice(1).map(k => obj[k] || "").join("|"));
+} else if (op === "json_obj") {
+  const kv = args.slice(1), obj = {};
+  for (let i = 0; i + 1 < kv.length; i += 2) {
+    const k = kv[i], v = kv[i + 1];
+    obj[k] = k === "dryRun" ? v === "true" : (v !== "" ? v : null);
+  }
+  console.log(JSON.stringify(obj));
 }
 ' "$@"
   fi
@@ -803,9 +818,10 @@ EOF
   run)
     proj=""; task_arg=""; role="peer"; name=""; cli_p=""; cli_m=""; cli_mode=""; cli_think=""
     cli_ib=""; rigour="standard"; task_id=""; origin="user"
-    worktree=0; base_branch=""; wait_flag=0; dry_run=0
+    worktree=0; base_branch=""; wait_flag=0; dry_run=0; json_out=0
     while [ $# -gt 0 ]; do
       case "$1" in
+        --json) json_out=1; shift ;;
         --role) role="${2:-}"; shift 2 ;;
         --provider) cli_p="${2:-}"; shift 2 ;;
         --model) cli_m="${2:-}"; shift 2 ;;
@@ -950,12 +966,22 @@ EOF
     fi
 
     args=(run --no-wait --json --title "SLP $proj $role $name" --label "slp=$role" --label "slp-project=$proj" --label "slp-name=$name" --label "slp-task=$eff_task_id" --label "slp-origin=$origin" --label "slp-report=$report_file" --provider "$eff_p" --cwd "$run_dir")
+    # Hook plugin Paseo không thấy label, chỉ thấy env lúc tạo agent: bridge/paseo-plugin chép các biến này vào metadata.
+    args+=(--env "SLP_PROJECT=$proj" --env "SLP_ROLE=$role" --env "SLP_NAME=$name" --env "SLP_TASK=$eff_task_id" --env "SLP_ORIGIN=$origin" --env "SLP_REPORT=$report_file" --env "SLP_HOME=$DATA")
     [ -n "$eff_m" ] && args+=(--model "$eff_m")
     [ -n "$eff_mode" ] && args+=(--mode "$eff_mode")
     [ -n "$eff_think" ] && args+=(--thinking "$eff_think")
     if [ -n "$ws_id" ]; then args+=(--workspace "$ws_id"); else args+=(--new-workspace local); fi
     args+=("$prompt")
 
+    run_json() {
+      slp_json json_obj agentId "$1" name "$name" role "$role" project "$proj" cwd "$2" reportPath "$report_file" \
+        inboxDir "$inbox_dir" workspaceId "$3" taskId "$eff_task_id" origin "$origin" provider "$eff_p" model "$eff_m" dryRun "$4"
+    }
+    if [ "$dry_run" -eq 1 ] && [ "$json_out" -eq 1 ]; then
+      run_json "" "$run_dir" "$ws_id" true
+      exit 0
+    fi
     if [ "$dry_run" -eq 1 ]; then
       echo "[DryRun] Role=$role Provider=$eff_p Model=$eff_m Mode=$eff_mode Thinking=$eff_think Inbox=${ib_mode}(${ib_src}) Rigour=$rigour TaskId=$eff_task_id Origin=$origin (source=$eff_src)"
       printf '[DryRun] paseo'; printf ' | %s' "${args[@]}"; printf '\n'
@@ -989,9 +1015,16 @@ EOF
     caller="${PASEO_AGENT_ID:-}"
     if [ -n "$caller" ] && [ "$caller" != "$agent_id" ] && ! agents_has_id "$state/agents.md" "$caller"; then
       agents_row "$(date '+%Y-%m-%d %H:%M')" "lead-$(date +%m%d-%H%M%S)" "lead" "" "" "$caller" "conductor (tự ghi khi slp run)" "đang làm" >> "$state/agents.md"
-      echo "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$proj'. Sửa bằng: ./slp.sh session $proj add $caller --role <vai-trò> --name <tên>"
+      [ "$json_out" -eq 1 ] || echo "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$proj'. Sửa bằng: ./slp.sh session $proj add $caller --role <vai-trò> --name <tên>"
     fi
     agents_row "$(date '+%Y-%m-%d %H:%M')" "$name" "$role" "$eff_p" "$eff_m" "$agent_id" "$task_rel" "đang làm" >> "$state/agents.md"
+    if [ "$json_out" -eq 1 ]; then
+      if [ -z "$ws_id" ]; then
+        ws_id="$(printf '%s' "$("$PASEO" workspace ls --json 2>&1 || true)" | slp_json ws_find "$run_dir")"
+      fi
+      run_json "$agent_id" "$agent_cwd" "$ws_id" false
+      exit 0
+    fi
     echo "Đã tạo agent '$name' ($eff_p${eff_m:+/$eff_m}, inbox=$ib_mode) cho '$proj' trên Paseo: $agent_id"
 
     if [ "$wait_flag" -eq 1 ]; then

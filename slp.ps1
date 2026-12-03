@@ -30,6 +30,7 @@
     -Rigour standard|high                                   (high: đính kèm skill Foundational Thinking + Statechart + Invariants)
     -TaskId <id>   -Origin <user|lead|bot:id>               (nhãn tương quan sẵn cho Event-Bridge)
     -Name <tên-agent>   -Wait   -DryRun
+    -Json                                                   (in đúng một dòng JSON {agentId, name, cwd, reportPath, ...} cho máy đọc, vd. bridge/itsaplan)
     -Worktree [-Base <nhánh>]                               (chỉ khi người dùng yêu cầu: 1 worktree dùng chung do Paseo quản lý)
 #>
 param(
@@ -53,6 +54,7 @@ param(
   [string]$Base,
   [switch]$Wait,
   [switch]$DryRun,
+  [switch]$Json,
   [switch]$Reset,
   [switch]$Archive
 )
@@ -719,6 +721,9 @@ switch ($Cmd) {
     $cliArgs = @('run', '--no-wait', '--json', '--title', "SLP $projName $Role $Name",
       '--label', "slp=$Role", '--label', "slp-project=$projName", '--label', "slp-name=$Name",
       '--label', "slp-task=$effTaskId", '--label', "slp-origin=$Origin", '--label', "slp-report=$reportFile",
+      # Hook plugin Paseo không thấy label, chỉ thấy env lúc tạo agent: bridge/paseo-plugin chép các biến này vào metadata.
+      '--env', "SLP_PROJECT=$projName", '--env', "SLP_ROLE=$Role", '--env', "SLP_NAME=$Name",
+      '--env', "SLP_TASK=$effTaskId", '--env', "SLP_ORIGIN=$Origin", '--env', "SLP_REPORT=$reportFile", '--env', "SLP_HOME=$Data",
       '--provider', $effProvider, '--cwd', $runDir)
     if ($effModel) { $cliArgs += @('--model', $effModel) }
     if ($effMode) { $cliArgs += @('--mode', $effMode) }
@@ -728,6 +733,11 @@ switch ($Cmd) {
     if ($wsId) { $cliArgs += @('--workspace', $wsId) } else { $cliArgs += @('--new-workspace', 'local') }
     $cliArgs += $prompt
 
+    $runInfo = [ordered]@{
+      agentId = $null; name = $Name; role = $Role; project = $projName; cwd = $runDir; reportPath = $reportFile
+      inboxDir = $inboxDir; workspaceId = $wsId; taskId = $effTaskId; origin = $Origin; provider = $effProvider; model = $effModel
+    }
+    if ($DryRun -and $Json) { $runInfo['dryRun'] = $true; ($runInfo | ConvertTo-Json -Compress); break }
     if ($DryRun) {
       Write-Host "[DryRun] Role=$Role Provider=$effProvider Model=$effModel Mode=$effMode Thinking=$effThinking Inbox=$($ib.Mode)($($ib.Source)) Rigour=$Rigour TaskId=$effTaskId Origin=$Origin (source=$($eff.Source))"
       Write-Host "[DryRun] paseo $($cliArgs -join ' | ')"
@@ -737,9 +747,9 @@ switch ($Cmd) {
 
     $out = Invoke-Paseo $cliArgs
     if ($LASTEXITCODE -ne 0) { throw "paseo run lỗi (exit $LASTEXITCODE): $out" }
-    $json = $out.Substring([Math]::Max(0, $out.IndexOf('{'))) | ConvertFrom-Json
-    $id = $json.agentId
-    $cwd = Normalize-PathForCompare $json.cwd
+    $created = $out.Substring([Math]::Max(0, $out.IndexOf('{'))) | ConvertFrom-Json
+    $id = $created.agentId
+    $cwd = Normalize-PathForCompare $created.cwd
     if (-not $wsId) {
       $ws = Find-Workspace $runDir
       if ($ws) { $null = Invoke-Paseo @('workspace', 'rename', $ws, "SLP $projName") }
@@ -747,7 +757,7 @@ switch ($Cmd) {
     if ($cwd -ne (Normalize-PathForCompare $runDir)) {
       $null = Invoke-Paseo @('stop', $id)
       $null = Invoke-Paseo @('archive', $id)
-      throw "Agent $id chạy sai thư mục (cwd='$($json.cwd)', cần '$runDir'). Đã stop + archive, không giao việc."
+      throw "Agent $id chạy sai thư mục (cwd='$($created.cwd)', cần '$runDir'). Đã stop + archive, không giao việc."
     }
     $taskRel = if ($knownsTask) { "knowns:$knownsTask" } elseif ($taskFile) { $taskFile.Replace("$Data\", '').Replace("$Data/", '') } else { $effTaskId }
     $agentsFile = Join-Path $state 'agents.md'
@@ -755,9 +765,15 @@ switch ($Cmd) {
     $caller = $env:PASEO_AGENT_ID
     if ($caller -and $caller -ne $id -and -not (@(Read-AgentRows $agentsFile) | Where-Object { $_.Id -eq $caller })) {
       Save-AgentRow $agentsFile (New-AgentRow $caller 'lead' ('lead-' + (Get-Date -Format 'MMdd-HHmmss')) '' '' 'conductor (tự ghi khi slp run)' 'đang làm')
-      Write-Host "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$projName'. Sửa bằng: .\slp.ps1 session $projName add $caller -Role <vai-trò> -Name <tên>"
+      if (-not $Json) { Write-Host "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$projName'. Sửa bằng: .\slp.ps1 session $projName add $caller -Role <vai-trò> -Name <tên>" }
     }
     Save-AgentRow $agentsFile (New-AgentRow $id $Role $Name $effProvider $effModel $taskRel 'đang làm')
+    if ($Json) {
+      $runInfo['agentId'] = $id; $runInfo['cwd'] = $created.cwd
+      if (-not $runInfo['workspaceId']) { $runInfo['workspaceId'] = Find-Workspace $runDir }
+      ($runInfo | ConvertTo-Json -Compress)
+      break
+    }
     Write-Host "Đã tạo agent '$Name' ($effProvider$(if($effModel){"/$effModel"}), inbox=$($ib.Mode)) cho '$projName' trên Paseo: $id"
 
     if ($Wait) {

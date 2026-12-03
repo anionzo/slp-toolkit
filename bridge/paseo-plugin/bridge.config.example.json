@@ -1,9 +1,9 @@
 {
+  "sink": "outbox",
+  "outboxDir": "",
+  "allowedProjects": [],
   "workerUrl": "https://slp-event-bridge.<your-subdomain>.workers.dev",
   "hmacSecret": "REPLACE_WITH_LONG_RANDOM_SHARED_SECRET",
-  "sendAllSlpAgents": true,
-  "allowedProjects": [],
-  "watchFile": "",
   "timeoutMs": 8000,
   "sendAttempts": 2
 }
