@@ -9,6 +9,7 @@
  * - "outbox" (default): write one JSON file per event to <SLP_HOME>/cloud/outbox/. No network
  *   call inside the daemon hook; bridge/itsaplan sends the events.
  * - "worker": sign the event and POST it to the Cloudflare Worker `/events` (bridge/worker).
+ * - "both": write the outbox event and also POST it to the Cloudflare Worker.
  *
  * Config path: $SLP_BRIDGE_CONFIG, or $SLP_HOME/bridge.json, or ~/.slp/bridge.json.
  * Without a config file the plugin uses the outbox sink for SLP agents.
@@ -20,7 +21,7 @@ import os from "node:os";
 import path from "node:path";
 
 interface BridgeConfig {
-  sink?: "outbox" | "worker";
+  sink?: "outbox" | "worker" | "both";
   outboxDir?: string;
   workerUrl?: string;
   hmacSecret?: string;
@@ -349,7 +350,7 @@ async function postToWorker(cfg: BridgeConfig, event: ReturnType<typeof buildEve
 export default function contribute(server: PluginServerContext) {
   const flushTimer = setInterval(() => {
     const cfg = loadConfig();
-    if (cfg.sink === "worker") void flushDeadLetters(cfg);
+    if (cfg.sink === "worker" || cfg.sink === "both") void flushDeadLetters(cfg);
   }, 60_000);
   flushTimer.unref?.();
 
@@ -370,10 +371,11 @@ export default function contribute(server: PluginServerContext) {
       if (!meta) return;
       const cfg = loadConfig();
       if (!projectAllowed(cfg, meta.project)) return;
-      if (cfg.sink === "worker") await flushDeadLetters(cfg).catch(() => undefined);
+      const sink = cfg.sink || "outbox";
+      if (sink === "worker" || sink === "both") await flushDeadLetters(cfg).catch(() => undefined);
       const event = buildEvent(agent, meta, turnId, outcome, Math.floor(Date.now() / 1000));
-      if (cfg.sink === "worker") await postToWorker(cfg, event);
-      else writeOutbox(cfg.outboxDir || path.join(meta.home || slpHome(), "cloud", "outbox"), event);
+      if (sink === "outbox" || sink === "both") writeOutbox(cfg.outboxDir || path.join(meta.home || slpHome(), "cloud", "outbox"), event);
+      if (sink === "worker" || sink === "both") await postToWorker(cfg, event);
     } catch (err) {
       await appendRawDeadLetter({ hook: "agent.turn.after", agentId: agent?.id, error: err instanceof Error ? err.message : String(err) });
     }

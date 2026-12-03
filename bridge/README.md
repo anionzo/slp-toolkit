@@ -8,7 +8,7 @@ Cầu nối sự kiện **0 đồng ($0/tháng)** chạy trên **Cloudflare Free
   - `src/state.ts`: Statechart thuần, kiểm HMAC-SHA256 + chống replay (±5 phút), loop guard (`origin=bot:*`), strict correlation, retry backoff tối đa 3 lần, payload `data_only_not_command` (< 2 KB).
   - `src/index.ts`: Endpoint `/health`, `/tasks/register`, `/tasks/<project>/<task_id>`, `/events` + Cron `*/5 * * * *` tự retry khi Bot trả `429`/`5xx` hoặc event bị kẹt `PENDING`/`SENDING`.
   - `test/state.test.ts`: Kiểm thử tự động (chạy bằng `node --test`, không cần cài thêm thư viện).
-- `bridge/paseo-plugin/`: Plugin Paseo (`>= 0.18`) chép biến `SLP_*` vào `metadata["slp"]`, lắng nghe `agent.turn.after` cho **mọi provider**; mặc định ghi sink `outbox` cho bridge/Itsaplan, hoặc khi đặt `sink: "worker"` thì ký HMAC và đẩy lên Worker.
+- `bridge/paseo-plugin/`: Plugin Paseo (`>= 0.18`) chép biến `SLP_*` vào `metadata["slp"]`, lắng nghe `agent.turn.after` cho **mọi provider**; mặc định ghi sink `outbox` cho bridge/Itsaplan, khi đặt `sink: "worker"` thì ký HMAC và đẩy lên Worker, hoặc `sink: "both"` để làm đồng thời cả hai.
 
 ---
 
@@ -58,7 +58,7 @@ npm run deploy
 Kiểm tra nhanh: `curl https://slp-event-bridge.<subdomain>.workers.dev/health` → `{"ok":true,"service":"slp-event-bridge"}`.
 
 ### Bước 4: Cấu hình Paseo Plugin trên máy riêng
-1. Chép `bridge/paseo-plugin/bridge.config.example.json` sang `~/.slp/bridge.json` (hoặc `%USERPROFILE%\.slp\bridge.json` trên Windows), đặt `sink: "worker"` và điền `workerUrl` + `hmacSecret` trùng với `SLP_HMAC_SECRET`. Sink mặc định `outbox` dành cho cầu nối Itsaplan, không gọi Worker trực tiếp.
+1. Chép `bridge/paseo-plugin/bridge.config.example.json` sang `~/.slp/bridge.json` (hoặc `%USERPROFILE%\.slp\bridge.json` trên Windows), đặt `sink: "worker"` và điền `workerUrl` + `hmacSecret` trùng với `SLP_HMAC_SECRET`. Sink mặc định `outbox` dành cho cầu nối Itsaplan; dùng `both` nếu muốn đồng thời báo Cloudflare Worker.
 2. Cài/nạp plugin trong thư mục `bridge/paseo-plugin/` vào Paseo daemon theo tài liệu plugin của phiên bản Paseo bạn đang dùng (`paseo plugin --help`).
 3. `slp.ps1 run` / `slp.sh run` truyền correlation qua biến `SLP_*`; plugin chép vào `metadata["slp"]` ở `agent.create.before` và khi agent xong lượt sẽ ký HMAC gửi tóm tắt về đúng Bot.
 

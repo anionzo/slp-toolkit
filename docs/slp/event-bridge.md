@@ -36,8 +36,8 @@ Trạng thái: **đã có sẵn mã nguồn triển khai tại [`bridge/`](../..
 ### Mảnh 1 — Paseo Plugin cục bộ (`agent.turn.after`)
 - Paseo ≥ 0.18 cho `agent.create.before` chỉnh `metadata` và `agent.turn.after` đọc `agent.metadata`, bắt được **mọi provider** (không bị giới hạn chỉ Claude).
 - `slp.ps1`/`slp.sh` truyền `SLP_PROJECT`, `SLP_ROLE`, `SLP_NAME`, `SLP_TASK`, `SLP_ORIGIN`, `SLP_REPORT`, `SLP_HOME` qua `--env`; plugin chép vào `metadata["slp"]`. Agent không có `metadata.slp` thì thoát ngay (`0` mạng).
-- Sink mặc định là `outbox` cho luồng Itsaplan; chỉ khi cấu hình `sink: "worker"` plugin mới đọc tóm tắt report và POST trực tiếp lên Cloudflare Worker.
-- Ở sink `worker`, plugin đọc tối đa một phần đầu report (bounded), sinh `event_id` ổn định theo `turnId` (hoặc UUID khi thiếu `turnId`), ký `X-SLP-Signature: HMAC-SHA256(secret, timestamp + body)` và POST `/events`.
+- Sink mặc định là `outbox` cho luồng Itsaplan; khi cấu hình `sink: "worker"` plugin POST trực tiếp lên Cloudflare Worker; `sink: "both"` vừa ghi outbox vừa POST Worker.
+- Ở sink `worker`/`both`, plugin đọc tối đa một phần đầu report (bounded), sinh `event_id` ổn định theo `turnId` (hoặc UUID khi thiếu `turnId`), ký `X-SLP-Signature: HMAC-SHA256(secret, timestamp + body)` và POST `/events`.
 
 ### Mảnh 2 — Cloudflare Worker + D1
 Hai bảng tối giản:

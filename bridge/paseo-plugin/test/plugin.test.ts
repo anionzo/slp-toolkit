@@ -107,3 +107,29 @@ test("turn hook writes an outbox event for SLP agents only", async () => {
     else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
   }
 });
+
+test("sink both writes outbox and posts to worker", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-home-"));
+  const cfgPath = path.join(home, "bridge.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({ sink: "both", workerUrl: "http://worker.test", hmacSecret: "secret" }), "utf8");
+  const prev = { cfg: process.env.SLP_BRIDGE_CONFIG, fetch: globalThis.fetch };
+  const calls: string[] = [];
+  process.env.SLP_BRIDGE_CONFIG = cfgPath;
+  globalThis.fetch = async (url: any) => {
+    calls.push(String(url));
+    return { ok: true, status: 200 } as any;
+  };
+  try {
+    const server = fakeServer();
+    const dispose = contribute(server as any);
+    const meta = { ...metaFromEnv(env)!, home };
+    await server.hooks["agent.turn.after"]({ agent: { id: "a2", metadata: { slp: meta } }, turnId: "t10", outcome: { kind: "completed" } });
+    assert.equal(fs.readdirSync(path.join(home, "cloud", "outbox")).length, 1);
+    assert.deepEqual(calls, ["http://worker.test/events"]);
+    if (typeof dispose === "function") dispose();
+  } finally {
+    globalThis.fetch = prev.fetch;
+    if (prev.cfg === undefined) delete process.env.SLP_BRIDGE_CONFIG;
+    else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
+  }
+});
