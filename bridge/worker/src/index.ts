@@ -125,9 +125,15 @@ async function transitionCurrentTask(
     console.warn(`invalid task transition: state=${task.state} event=${event} task=${project}/${taskId}`);
     return;
   }
-  await env.DB.prepare(`UPDATE tasks SET state = ?, updated_at = ? WHERE project = ? AND task_id = ?`)
-    .bind(nextState, Math.floor(Date.now() / 1000), project, taskId)
+  const updateRes = await env.DB.prepare(
+    `UPDATE tasks SET state = ?, updated_at = ?
+     WHERE project = ? AND task_id = ? AND current_event_id = ? AND state = ?`,
+  )
+    .bind(nextState, Math.floor(Date.now() / 1000), project, taskId, eventId, task.state)
     .run();
+  if (!updateRes.meta.changes) {
+    console.warn(`skipped stale task transition: state=${task.state} event=${event} task=${project}/${taskId}`);
+  }
 }
 
 async function deliverToBot(
@@ -445,6 +451,15 @@ async function sweepRetries(env: Env): Promise<void> {
 
   for (const row of due.results) {
     if (!(await claimRetryEvent(env, row, nowSec, staleBefore))) continue;
+
+    if (!row.bot_id.trim()) {
+      await env.DB.prepare(
+        `UPDATE events SET delivery_status = 'NO_ROUTE', claimed_at = NULL, last_error = 'missing_routed_bot_id' WHERE event_id = ?`,
+      )
+        .bind(row.event_id)
+        .run();
+      continue;
+    }
 
     const route = resolveWebhookRoute(row.bot_id, webhooks);
     if (!route) {
