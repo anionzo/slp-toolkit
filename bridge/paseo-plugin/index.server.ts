@@ -374,8 +374,23 @@ export default function contribute(server: PluginServerContext) {
       const sink = cfg.sink || "outbox";
       if (sink === "worker" || sink === "both") await flushDeadLetters(cfg).catch(() => undefined);
       const event = buildEvent(agent, meta, turnId, outcome, Math.floor(Date.now() / 1000));
-      if (sink === "outbox" || sink === "both") writeOutbox(cfg.outboxDir || path.join(meta.home || slpHome(), "cloud", "outbox"), event);
+      let outboxError: unknown = null;
+      if (sink === "outbox" || sink === "both") {
+        try {
+          writeOutbox(cfg.outboxDir || path.join(meta.home || slpHome(), "cloud", "outbox"), event);
+        } catch (err) {
+          outboxError = err;
+        }
+      }
       if (sink === "worker" || sink === "both") await postToWorker(cfg, event);
+      if (outboxError) {
+        await appendRawDeadLetter({
+          hook: "outbox",
+          agentId: agent.id,
+          error: outboxError instanceof Error ? outboxError.message : String(outboxError),
+          event,
+        });
+      }
     } catch (err) {
       await appendRawDeadLetter({ hook: "agent.turn.after", agentId: agent?.id, error: err instanceof Error ? err.message : String(err) });
     }

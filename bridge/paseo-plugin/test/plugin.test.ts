@@ -133,3 +133,33 @@ test("sink both writes outbox and posts to worker", async () => {
     else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
   }
 });
+
+test("sink both still posts to worker when outbox write fails", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-home-"));
+  const blockedOutbox = path.join(home, "outbox-file");
+  fs.writeFileSync(blockedOutbox, "not a directory", "utf8");
+  const cfgPath = path.join(home, "bridge.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({ sink: "both", outboxDir: blockedOutbox, workerUrl: "http://worker.test", hmacSecret: "secret" }), "utf8");
+  const prev = { cfg: process.env.SLP_BRIDGE_CONFIG, home: process.env.SLP_HOME, fetch: globalThis.fetch };
+  const calls: string[] = [];
+  process.env.SLP_BRIDGE_CONFIG = cfgPath;
+  process.env.SLP_HOME = home;
+  globalThis.fetch = async (url: any) => {
+    calls.push(String(url));
+    return { ok: true, status: 200 } as any;
+  };
+  try {
+    const server = fakeServer();
+    const dispose = contribute(server as any);
+    const meta = { ...metaFromEnv(env)!, home };
+    await server.hooks["agent.turn.after"]({ agent: { id: "a3", metadata: { slp: meta } }, turnId: "t11", outcome: { kind: "completed" } });
+    assert.deepEqual(calls, ["http://worker.test/events"]);
+    if (typeof dispose === "function") dispose();
+  } finally {
+    globalThis.fetch = prev.fetch;
+    if (prev.cfg === undefined) delete process.env.SLP_BRIDGE_CONFIG;
+    else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
+    if (prev.home === undefined) delete process.env.SLP_HOME;
+    else process.env.SLP_HOME = prev.home;
+  }
+});
