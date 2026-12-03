@@ -96,9 +96,17 @@ Nguyên văn bài giao và báo cáo của cả hai vòng: [`itsaplan-reviews/`]
 - `lead.md`: commit không ghi công AI.
 - **Đã thử thật plugin** (2026-12-03, Windows, Paseo 0.18.1): `paseo plugin add bridge/paseo-plugin` → `slp-event-bridge running`. Agent Grok tạo bằng `slp.ps1 run … -TaskId PLUG-1 -Origin test:plugin -Json` (lần chạy thật đầu tiên của `-Json`, ra đúng một dòng JSON có `agentId`). Xong lượt, plugin ghi đúng một file `<SLP_HOME>/cloud/outbox/<event_id>.json` với `project`, `task_id`, `origin`, `report_path`, `turn_id`, `outcome: completed`; outbox theo `SLP_HOME` của `slp run` (thư mục tạm), không rơi vào `~/.slp`. Không có lỗi trong `events-failed.jsonl`. Kết luận: `--env` tới được `agent.create.before`, metadata tới được `agent.turn.after`.
 
+- **Project điều phối trên cloud** (2026-12-03): `bridge/itsaplan/bootstrap.mjs` tạo `anionzo-ai.SLP` (tên Supervision): 8 column (Inbox, Ready, Queued, Running, In review, Blocked, Done, Canceled), 4 field (`knowns_ref`, `paseo_agent`, `candidate_sha`, `report_kind`), label `project:<tên>` cho mọi project, 85 issue mirror task `in-progress`/`in-review` của hub Knowns (tiêu đề bắt đầu bằng id Knowns, field `knowns_ref`), 7 doc ghim (cách làm việc, 3 vai trò, sổ project, thiết kế cầu nối, ghi chép này). Chạy lại không tạo trùng; chỉ đọc `SLP_HOME`, không ghi gì ở máy.
+
+  ```bash
+  ITSAPLAN_URL=http://<instance>:3100 ITSAPLAN_API_KEY=<key> SLP_HOME=<kho-điều-phối> \
+    node bridge/itsaplan/bootstrap.mjs --team <teamId> [--key SLP] [--name Supervision] [--status in-progress,in-review] [--dry-run]
+  ```
+  Chưa làm: task trong Knowns riêng của từng project (daotao, knowns…); task đã `done` không bị gỡ khỏi cloud khi chạy lại.
+
 Chưa làm:
 1. **`bridge/itsaplan`** (P1–P2 trong thiết kế): claim, heartbeat, máy trạng thái run/phiên, khóa, outbox → cloud, `doctor`, service Windows/Linux, test.
-2. **Cấu hình cloud** (mục 4 thiết kế): project điều phối, column, field, external agent theo máy (`delegationDelaySec = 0`, mention cho Lead), role không có quyền xóa.
+2. **Cấu hình cloud còn lại** (mục 4 thiết kế): external agent theo máy (`delegationDelaySec = 0`, mention cho Lead), role không có quyền xóa, schedule `status` cho column Done/Canceled. Project, column, field, label đã có (bootstrap).
 3. Rotate key god, cấp key riêng cho agent.
 4. `slp.sh run --json` mới thử bằng `--dry-run` (Git Bash, paseo giả); chưa chạy thật trên Linux.
 
