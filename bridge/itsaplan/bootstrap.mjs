@@ -221,23 +221,58 @@ async function main() {
   }
   log(`issues: ${created} created, ${updated} updated, ${same} unchanged`);
 
-  // 5. Pinned mirror documents
-  const docs = await mcp.call("list_documents", { projectKey: ref });
-  for (const d of docSources(home, registry)) {
-    const have = docs.find((x) => x.title === d.title && !x.archivedAt);
+  // 5. Documents, matched by metadata.slpSource so equal titles ("Overview") stay apart.
+  const docs = (await mcp.call("list_documents", { projectKey: ref })).filter((x) => !x.archivedAt);
+  const bySource = new Map(docs.filter((x) => x.metadata?.slpSource).map((x) => [x.metadata.slpSource, x]));
+  const stats = { created: 0, updated: 0, same: 0 };
+  async function upsertDoc({ title, source, content, parentId = null, pin = false }) {
+    const meta = { slpSource: source, slpHash: hash(`${title}\n${content}`) };
+    const have = bySource.get(source) ?? (pin ? docs.find((x) => x.title === title && !x.metadata?.slpSource) : undefined);
     let docId = have?.id;
     if (!have) {
-      const made = await write("create_document", { projectKey: ref, title: d.title, content: d.content, metadata: { slpSource: d.source, slpHash: hash(d.content) } }, `create doc ${d.title}`);
+      const made = await write("create_document", { projectKey: ref, title, content, parentId, metadata: meta }, `create doc ${source}`);
       docId = made?.id;
-    } else {
+      if (made) bySource.set(source, made);
+      stats.created++;
+    } else if (have.metadata?.slpHash !== meta.slpHash || (have.parentId ?? null) !== (parentId ?? null)) {
       const full = await mcp.call("get_document", { projectKey: ref, documentId: have.id });
-      if (full.metadata?.slpHash !== hash(d.content)) {
-        if (full.metadata?.slpHash && full.metadata.slpHash !== hash(full.content ?? "")) log(`  note: doc "${d.title}" was edited on the instance; overwriting with the source`);
-        await write("update_document", { projectKey: ref, documentId: have.id, version: full.version, content: d.content, metadata: { slpSource: d.source, slpHash: hash(d.content) } }, `update doc ${d.title}`);
-      }
-    }
-    if (docId && !have?.isPinned) await write("set_document_pin", { projectKey: ref, documentId: docId, isPinned: true }, `  pin ${d.title}`);
+      await write("update_document", { projectKey: ref, documentId: have.id, version: full.version, title, content, parentId, metadata: meta }, `update doc ${source}`);
+      stats.updated++;
+    } else stats.same++;
+    if (pin && docId && !have?.isPinned) await write("set_document_pin", { projectKey: ref, documentId: docId, isPinned: true }, `  pin ${title}`);
+    return docId;
   }
+
+  for (const d of docSources(home, registry)) await upsertDoc({ ...d, pin: true });
+
+  // Every Knowns doc of the hub, under one folder document per path segment.
+  const kdocs = JSON.parse(knowns(home, ["doc", "list", "--json"])).sort((a, b) => a.path.localeCompare(b.path));
+  const rootId = await upsertDoc({ title: "Knowns (kho điều phối)", source: "knowns-folder:", content: `> ${MIRROR_NOTE}\n\nDoc trong Knowns của kho điều phối (\`${home}\`), giữ cây thư mục. ${kdocs.length} doc.` });
+  const folderIds = new Map([["", rootId]]);
+  async function folderId(folder) {
+    if (folderIds.has(folder)) return folderIds.get(folder);
+    const parent = folder.includes("/") ? folder.slice(0, folder.lastIndexOf("/")) : "";
+    const parentId = await folderId(parent);
+    const id = await upsertDoc({ title: folder.split("/").pop(), source: `knowns-folder:${folder}`, parentId, content: `> ${MIRROR_NOTE}\n\nThư mục \`${folder}\` trong Knowns của kho điều phối.` });
+    folderIds.set(folder, id);
+    return id;
+  }
+  for (const k of kdocs) {
+    const folder = k.folder ?? (k.path.includes("/") ? k.path.slice(0, k.path.lastIndexOf("/")) : "");
+    const parentId = await folderId(folder);
+    const prefix = folder ? `${folder.split("/").pop()}: ` : "";
+    const header = [`> ${MIRROR_NOTE}`, `> Knowns: \`${k.path}\`${k.tags?.length ? ` · tag ${k.tags.map((t) => `\`${t}\``).join(", ")}` : ""} · cập nhật ${k.updatedAt}`];
+    if (k.description) header.push(`>`, `> ${k.description}`);
+    await upsertDoc({ title: `${prefix}${k.title}`.slice(0, 250), source: `knowns:${k.path}`, parentId, content: `${header.join("\n")}\n\n${k.content ?? ""}`.slice(0, 249000) });
+  }
+
+  // The short protocol of each project.
+  const protoRoot = await upsertDoc({ title: "Protocol các project", source: "protocol-folder:", content: `> ${MIRROR_NOTE}\n\n\`projects/<tên>/protocol.md\` của kho điều phối: lệnh test, vùng cấm, cách làm việc riêng của từng project.` });
+  for (const name of Object.keys(registry).sort()) {
+    const body = readIf(path.join(home, "projects", name, "protocol.md"));
+    if (body) await upsertDoc({ title: `${name}: protocol`, source: `protocol:${name}`, parentId: protoRoot, content: `> ${MIRROR_NOTE}\n> Nguồn: \`projects/${name}/protocol.md\`\n\n${body}` });
+  }
+  log(`docs: ${stats.created} created, ${stats.updated} updated, ${stats.same} unchanged`);
   log("done");
 }
 
