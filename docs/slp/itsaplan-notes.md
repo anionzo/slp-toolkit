@@ -83,6 +83,8 @@ Mẫu cho Codex, opencode, Antigravity, Copilot: xem `docs/runner.md` của itsa
 4. Vòng 2 (`paseo send` cùng agent): 5/6 đã sửa; lỗi mới `runTurn` chặn run reply khi run cũ còn giữ. Sửa thành v3 (run là một lượt, phiên giữ agent).
 5. Lead kiểm lại từng phát hiện trong source trước khi sửa; archive agent review sau khi xong.
 
+Nguyên văn bài giao và báo cáo của cả hai vòng: [`itsaplan-reviews/`](itsaplan-reviews/README.md).
+
 ## 6. Trạng thái
 
 Đã có trên `main`:
