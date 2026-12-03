@@ -2,8 +2,6 @@
 -- Fresh deployments only need schema.sql. Back up/export D1 before running this migration.
 -- Apply once: npx wrangler d1 execute slp-bridge --remote --file=./schema-v2-migration.sql
 
-BEGIN TRANSACTION;
-
 CREATE TABLE tasks_v2 (
   project TEXT NOT NULL,
   task_id TEXT NOT NULL,
@@ -17,7 +15,24 @@ CREATE TABLE tasks_v2 (
 );
 
 INSERT INTO tasks_v2 (project, task_id, agent_id, bot_id, origin, state, current_event_id, updated_at)
-SELECT project, task_id, agent_id, bot_id, origin, state, NULL, updated_at FROM tasks;
+SELECT
+  t.project,
+  t.task_id,
+  t.agent_id,
+  t.bot_id,
+  t.origin,
+  t.state,
+  (
+    SELECT e.event_id
+    FROM events e
+    WHERE e.project = t.project
+      AND e.task_id = t.task_id
+      AND e.delivery_status IN ('PENDING', 'RETRY_PENDING')
+    ORDER BY e.created_at DESC
+    LIMIT 1
+  ),
+  t.updated_at
+FROM tasks t;
 
 DROP TABLE tasks;
 ALTER TABLE tasks_v2 RENAME TO tasks;
@@ -58,5 +73,3 @@ ALTER TABLE events_v2 RENAME TO events;
 
 CREATE INDEX IF NOT EXISTS idx_events_retry ON events (delivery_status, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_events_project_task ON events (project, task_id);
-
-COMMIT;

@@ -21,8 +21,10 @@ jobs:
       - name: Check Bash syntax
         run: bash -n slp.sh
 
-      - name: Validate D1 schema and correlation constraints
-        run: python3 bridge/worker/test/schema.test.py
+      - name: Validate D1 schema, migration, and correlation constraints
+        run: |
+          python3 bridge/worker/test/schema.test.py
+          python3 bridge/worker/test/migration.test.py
 
       - name: Install, typecheck, and test worker
         working-directory: bridge/worker
