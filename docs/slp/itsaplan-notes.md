@@ -94,13 +94,13 @@ Nguyên văn bài giao và báo cáo của cả hai vòng: [`itsaplan-reviews/`]
 - Plugin `bridge/paseo-plugin`: metadata từ env, sink `outbox` (mặc định), `worker`, `both`; test `node --test`.
 - Worker: migration v2, sửa retry/route, CI (`.github/workflows/ci.yml`).
 - `lead.md`: commit không ghi công AI.
+- **Đã thử thật plugin** (2026-12-03, Windows, Paseo 0.18.1): `paseo plugin add bridge/paseo-plugin` → `slp-event-bridge running`. Agent Grok tạo bằng `slp.ps1 run … -TaskId PLUG-1 -Origin test:plugin -Json` (lần chạy thật đầu tiên của `-Json`, ra đúng một dòng JSON có `agentId`). Xong lượt, plugin ghi đúng một file `<SLP_HOME>/cloud/outbox/<event_id>.json` với `project`, `task_id`, `origin`, `report_path`, `turn_id`, `outcome: completed`; outbox theo `SLP_HOME` của `slp run` (thư mục tạm), không rơi vào `~/.slp`. Không có lỗi trong `events-failed.jsonl`. Kết luận: `--env` tới được `agent.create.before`, metadata tới được `agent.turn.after`.
 
 Chưa làm:
-1. **Cài plugin vào Paseo và thử thật**: kiểm `--env` tới được `agent.create.before`, `agent.turn.after` ghi file vào `<SLP_HOME>/cloud/outbox/`.
-2. **`bridge/itsaplan`** (P1–P2 trong thiết kế): claim, heartbeat, máy trạng thái run/phiên, khóa, outbox → cloud, `doctor`, service Windows/Linux, test.
-3. **Cấu hình cloud** (mục 4 thiết kế): project điều phối, column, field, external agent theo máy (`delegationDelaySec = 0`, mention cho Lead), role không có quyền xóa.
-4. Rotate key god, cấp key riêng cho agent.
-5. `slp.ps1 run -Json` mới thử bằng `-DryRun`; cần một lần chạy thật.
+1. **`bridge/itsaplan`** (P1–P2 trong thiết kế): claim, heartbeat, máy trạng thái run/phiên, khóa, outbox → cloud, `doctor`, service Windows/Linux, test.
+2. **Cấu hình cloud** (mục 4 thiết kế): project điều phối, column, field, external agent theo máy (`delegationDelaySec = 0`, mention cho Lead), role không có quyền xóa.
+3. Rotate key god, cấp key riêng cho agent.
+4. `slp.sh run --json` mới thử bằng `--dry-run` (Git Bash, paseo giả); chưa chạy thật trên Linux.
 
 ## 7. Bắt đầu lại ở máy/session khác
 

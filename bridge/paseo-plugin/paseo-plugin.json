@@ -1,0 +1,8 @@
+{
+  "id": "slp-event-bridge",
+  "name": "SLP event bridge",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}

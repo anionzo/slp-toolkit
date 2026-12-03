@@ -59,7 +59,13 @@ Kiểm tra nhanh: `curl https://slp-event-bridge.<subdomain>.workers.dev/health`
 
 ### Bước 4: Cấu hình Paseo Plugin trên máy riêng
 1. Chép `bridge/paseo-plugin/bridge.config.example.json` sang `~/.slp/bridge.json` (hoặc `%USERPROFILE%\.slp\bridge.json` trên Windows), đặt `sink: "worker"` và điền `workerUrl` + `hmacSecret` trùng với `SLP_HMAC_SECRET`. Sink mặc định `outbox` dành cho cầu nối Itsaplan; dùng `both` nếu muốn đồng thời báo Cloudflare Worker.
-2. Cài/nạp plugin trong thư mục `bridge/paseo-plugin/` vào Paseo daemon theo tài liệu plugin của phiên bản Paseo bạn đang dùng (`paseo plugin --help`).
+2. Cài plugin từ thư mục (cần Paseo >= 0.18.1; `paseo-plugin.json` mang id `slp-event-bridge`):
+   ```bash
+   paseo plugin add <đường-dẫn-slp-toolkit>/bridge/paseo-plugin
+   paseo plugin ls                      # slp-event-bridge  running  yes
+   paseo plugin logs slp-event-bridge   # [paseo] Plugin ready
+   ```
+   Plugin chạy trực tiếp từ thư mục đó: sau `git pull` thì cài lại (hoặc khởi động lại daemon) để nạp bản mới. Đã thử trên Windows, Paseo 0.18.1 (2026-12-03): agent tạo bằng `slp.ps1 run ... -Json` có `metadata["slp"]`, xong lượt thì có một file sự kiện trong `<SLP_HOME>/cloud/outbox/` (theo `SLP_HOME` của lệnh `slp run`, không theo môi trường của daemon).
 3. `slp.ps1 run` / `slp.sh run` truyền correlation qua biến `SLP_*`; plugin chép vào `metadata["slp"]` ở `agent.create.before` và khi agent xong lượt sẽ ký HMAC gửi tóm tắt về đúng Bot.
 
 **Yêu cầu với webhook Bot:** luôn dedupe theo header `x-slp-event-id`. Worker cố gắng tránh gọi trùng bằng claim/lease và backoff, nhưng không hệ phân tán nào tự bảo đảm được exactly-once khi mạng hoặc worker chết giữa chừng; `x-slp-event-id` là khoá idempotency bắt buộc ở phía nhận.
