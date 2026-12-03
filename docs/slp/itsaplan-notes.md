@@ -1,6 +1,6 @@
 # Ghi chép nghiên cứu Itsaplan + SLP (để làm tiếp ở máy/session khác)
 
-Cập nhật 2026-12-03. Đi kèm thiết kế [`itsaplan-bridge.md`](itsaplan-bridge.md) (v3). File này ghi những gì đã kiểm, đã chốt với người dùng, trạng thái hiện tại và việc tiếp theo. Không chứa key hay địa chỉ instance thật: thay `<instance>` và `<key>` bằng giá trị của bạn.
+Cập nhật 2026-12-03. Đi kèm thiết kế [`itsaplan-bridge.md`](itsaplan-bridge.md) (v3.1). File này ghi những gì đã kiểm, đã chốt với người dùng, trạng thái hiện tại và việc tiếp theo. Không chứa key hay địa chỉ instance thật: thay `<instance>` và `<key>` bằng giá trị của bạn.
 
 ## 1. Đã chốt với người dùng (2026-12-03)
 
@@ -81,6 +81,7 @@ Mẫu cho Codex, opencode, Antigravity, Copilot: xem `docs/runner.md` của itsa
 2. Viết `itsaplan-bridge.md` v1, giao **Grok 4.7** review độc lập chỉ đọc bằng `slp run <project> <assignment.md> -Provider grok -Model grok-4.7`, đợi bằng `paseo wait`.
 3. Vòng 1: 6 lỗi mức cao (thứ tự ghi state, heartbeat `null`, `paseo wait` trả sớm, cách tạo run, mention mặc định tắt, K9 sai). Sửa thành v2.
 4. Vòng 2 (`paseo send` cùng agent): 5/6 đã sửa; lỗi mới `runTurn` chặn run reply khi run cũ còn giữ. Sửa thành v3 (run là một lượt, phiên giữ agent).
+6. Rà lại v3 với hai báo cáo: còn ba chỗ hở (mục 8 "`git pull` lỗi thì giữ run" trái RESOLVE và `runTurn`; nút Stop không tới được phiên CHỜ; `canceled` chỉ vẽ ở WATCHING). Sửa thành v3.1: pull lỗi thì run `failed`, column Canceled có schedule `status` để đóng phiên CHỜ, bảng Stop cho mọi trạng thái.
 5. Lead kiểm lại từng phát hiện trong source trước khi sửa; archive agent review sau khi xong.
 
 Nguyên văn bài giao và báo cáo của cả hai vòng: [`itsaplan-reviews/`](itsaplan-reviews/README.md).
@@ -88,7 +89,7 @@ Nguyên văn bài giao và báo cáo của cả hai vòng: [`itsaplan-reviews/`]
 ## 6. Trạng thái
 
 Đã có trên `main`:
-- Thiết kế `itsaplan-bridge.md` v3.
+- Thiết kế `itsaplan-bridge.md` v3.1.
 - `slp.ps1` / `slp.sh`: `-Json` / `--json` (một dòng JSON `agentId, name, role, project, cwd, reportPath, inboxDir, workspaceId, taskId, origin, provider, model`), `--env SLP_PROJECT/ROLE/NAME/TASK/ORIGIN/REPORT/HOME`.
 - Plugin `bridge/paseo-plugin`: metadata từ env, sink `outbox` (mặc định), `worker`, `both`; test `node --test`.
 - Worker: migration v2, sửa retry/route, CI (`.github/workflows/ci.yml`).
@@ -107,7 +108,7 @@ Chưa làm:
 git clone https://github.com/anionzo/slp-toolkit && cd slp-toolkit
 # đọc theo thứ tự
 docs/slp/itsaplan-notes.md      # file này
-docs/slp/itsaplan-bridge.md     # thiết kế v3
+docs/slp/itsaplan-bridge.md     # thiết kế v3.1
 bridge/README.md                # plugin + worker
 # kiểm nhanh
 node --test bridge/paseo-plugin/test/plugin.test.ts

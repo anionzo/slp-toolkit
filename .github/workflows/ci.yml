@@ -34,8 +34,9 @@ jobs:
           npm test
           npm run test:integration
 
-      - name: Install and typecheck Paseo plugin
+      - name: Install, typecheck, and test Paseo plugin
         working-directory: bridge/paseo-plugin
         run: |
           npm ci
           npm run typecheck
+          npm test
