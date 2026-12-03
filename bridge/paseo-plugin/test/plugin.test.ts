@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import contribute, { buildEvent, eventId, metaFromAgent, metaFromEnv, writeOutbox } from "../index.server.ts";
+
+const env = {
+  SLP_PROJECT: "dyneq",
+  SLP_ROLE: "peer",
+  SLP_NAME: "slp-42",
+  SLP_TASK: "SLP-7",
+  SLP_ORIGIN: "itsaplan:42",
+  SLP_REPORT: "/tmp/slp-42-report.md",
+  SLP_HOME: "/tmp/slp home",
+};
+
+type Handler = (e: any) => Promise<any>;
+
+function fakeServer() {
+  const hooks: Record<string, Handler> = {};
+  return {
+    hooks,
+    addHook(name: string, handler: Handler) {
+      hooks[name] = handler;
+      return () => delete hooks[name];
+    },
+  };
+}
+
+test("metaFromEnv ignores agents without SLP_PROJECT", () => {
+  assert.equal(metaFromEnv(undefined), null);
+  assert.equal(metaFromEnv({ OTHER: "x" }), null);
+  assert.deepEqual(metaFromEnv(env), {
+    project: "dyneq", role: "peer", name: "slp-42", task: "SLP-7", origin: "itsaplan:42",
+    report: "/tmp/slp-42-report.md", home: "/tmp/slp home",
+  });
+});
+
+test("metaFromAgent reads metadata.slp and rejects other shapes", () => {
+  assert.equal(metaFromAgent({ id: "a" }), null);
+  assert.equal(metaFromAgent({ id: "a", metadata: { slp: "x" } }), null);
+  assert.equal(metaFromAgent({ id: "a", metadata: { slp: { project: "" } } }), null);
+  const meta = metaFromAgent({ id: "a", metadata: { slp: { project: "dyneq", task: "SLP-7", extra: 1 } } });
+  assert.equal(meta?.project, "dyneq");
+  assert.equal(meta?.task, "SLP-7");
+  assert.equal(meta?.report, "");
+});
+
+test("eventId is stable for the same turn and differs by outcome", () => {
+  assert.equal(eventId("a", "t1", "completed", 1), eventId("a", "t1", "completed", 999));
+  assert.notEqual(eventId("a", "t1", "completed", 1), eventId("a", "t1", "failed", 1));
+  assert.equal(eventId("a", null, "completed", 5), eventId("a", null, "completed", 5));
+  assert.equal(eventId("a", "t1", "completed", 1).length, 32);
+});
+
+test("buildEvent carries the failure message only for failed turns", () => {
+  const meta = metaFromEnv(env)!;
+  const ok = buildEvent({ id: "a", cwd: "/repo" }, meta, "t1", { kind: "completed" }, 10);
+  assert.equal(ok.error, null);
+  assert.equal(ok.report_path, "/tmp/slp-42-report.md");
+  const bad = buildEvent({ id: "a" }, meta, "t2", { kind: "failed", error: { message: "boom" } }, 10);
+  assert.equal(bad.outcome, "failed");
+  assert.equal(bad.error, "boom");
+});
+
+test("writeOutbox writes once per event id and leaves no temp file", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slp-outbox-"));
+  const file = writeOutbox(dir, { event_id: "e1", n: 1 } as any);
+  writeOutbox(dir, { event_id: "e1", n: 2 } as any);
+  assert.deepEqual(fs.readdirSync(dir), ["e1.json"]);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).n, 1);
+});
+
+test("create hook copies SLP env into metadata and keeps the rest of the request", async () => {
+  const server = fakeServer();
+  contribute(server as any);
+  const request = { config: { provider: "grok" }, env, metadata: { other: 1 }, workspaceId: "w" };
+  const out = await server.hooks["agent.create.before"]({ request });
+  assert.deepEqual(out.config, request.config);
+  assert.equal(out.workspaceId, "w");
+  assert.equal(out.metadata.other, 1);
+  assert.equal(out.metadata.slp.project, "dyneq");
+  assert.equal(await server.hooks["agent.create.before"]({ request: { env: {} } }), undefined);
+});
+
+test("turn hook writes an outbox event for SLP agents only", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-home-"));
+  const prev = { cfg: process.env.SLP_BRIDGE_CONFIG };
+  process.env.SLP_BRIDGE_CONFIG = path.join(home, "missing.json");
+  try {
+    const server = fakeServer();
+    contribute(server as any);
+    const turn = server.hooks["agent.turn.after"];
+    await turn({ agent: { id: "x", metadata: {} }, turnId: "t", outcome: { kind: "completed" } });
+    const meta = { ...metaFromEnv(env)!, home };
+    await turn({ agent: { id: "a1", metadata: { slp: meta } }, turnId: "t9", outcome: { kind: "completed" } });
+    const outbox = path.join(home, "cloud", "outbox");
+    const files = fs.readdirSync(outbox);
+    assert.equal(files.length, 1);
+    const ev = JSON.parse(fs.readFileSync(path.join(outbox, files[0]), "utf8"));
+    assert.equal(ev.agent_id, "a1");
+    assert.equal(ev.task_id, "SLP-7");
+    assert.equal(ev.origin, "itsaplan:42");
+  } finally {
+    if (prev.cfg === undefined) delete process.env.SLP_BRIDGE_CONFIG;
+    else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
+  }
+});

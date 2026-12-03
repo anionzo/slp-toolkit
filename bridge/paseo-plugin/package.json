@@ -1,10 +1,13 @@
 {
   "name": "slp-paseo-event-bridge",
-  "version": "1.0.0",
-  "description": "Paseo daemon plugin: pushes signed agent.turn.after summaries to SLP Cloudflare Worker Event-Bridge for all providers.",
+  "version": "2.0.0",
+  "description": "Paseo daemon plugin: tags SLP agents through metadata and writes agent.turn.after events to the SLP outbox (or signs them to the Cloudflare Worker) for all providers.",
   "type": "module",
   "main": "index.server.ts",
+  "scripts": {
+    "test": "node --test test/plugin.test.ts"
+  },
   "requirements": {
-    "paseo": ">=0.14.0"
+    "paseo": ">=0.18.0"
   }
 }
