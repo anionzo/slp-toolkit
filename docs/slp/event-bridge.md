@@ -1,6 +1,6 @@
 # Cầu nối sự kiện (Event-Bridge): Paseo ↔ Cloudflare Workers (Free) ↔ Bot
 
-Trạng thái: **đã có sẵn mã nguồn triển khai tại [`bridge/`](../../bridge/README.md)** (`bridge/worker/` cho Cloudflare Workers + D1 Free Tier và `bridge/paseo-plugin/` cho Paseo daemon `>= 0.14`). CLI `slp.ps1` và `slp.sh` đã gắn sẵn đủ nhãn tương quan (`slp-project`, `slp-task`, `slp-origin`, `slp-report`) trên mọi agent Paseo để nối trực tiếp với cầu nối này.
+Trạng thái: **đã có sẵn mã nguồn triển khai tại [`bridge/`](../../bridge/README.md)** (`bridge/worker/` cho Cloudflare Workers + D1 Free Tier và `bridge/paseo-plugin/` cho Paseo daemon `>= 0.18`). CLI `slp.ps1` và `slp.sh` truyền tương quan qua biến `SLP_*`; plugin chép các biến này vào `metadata["slp"]` rồi dùng chúng ở `agent.turn.after`.
 
 ## 1. Mục tiêu
 - **Không polling** định kỳ (tiết kiệm token, không tạo nhiễu context).
@@ -27,17 +27,17 @@ Trạng thái: **đã có sẵn mã nguồn triển khai tại [`bridge/`](../..
       ▼                                                       │
 [Cloudflare Worker + D1 (Free $0)]                            │
       │ 2. Chiều xuống (local exec / Tunnel / pull queue)     │ 3. Paseo Plugin `agent.turn.after`
-      ▼                                                       │    đọc labels + tóm tắt report → HMAC POST /events
+      ▼                                                       │    đọc metadata + tóm tắt report → HMAC POST /events
 [Dedicated Machine: Paseo + slp-toolkit]
   • Agent chạy (Claude / Antigravity agy / Codex / OpenCode / Pi / Grok)
-  • Đã gắn sẵn labels: slp-project, slp-task, slp-origin, slp-report
+  • `slp run` truyền correlation bằng `--env SLP_*`; plugin chép vào `metadata["slp"]`
 ```
 
 ### Mảnh 1 — Paseo Plugin cục bộ (`agent.turn.after`)
-- Paseo ≥ 0.14 hỗ trợ plugin TypeScript đăng ký `server.addHook("agent.turn.after", async (event) => { ... })`, bắt được **mọi provider** (không bị giới hạn chỉ Claude).
-- Đọc 4 nhãn do `slp.ps1`/`slp.sh` đã gắn sẵn (`slp-project`, `slp-task`, `slp-origin`, `slp-report`). Nếu không phải agent SLP hoặc không nằm trong danh sách theo dõi → thoát ngay (`0` mạng).
-- Đọc tóm tắt (< 1.5 KB) từ đúng đường dẫn `slp-report` (hoạt động y hệt cho cả `inboxMode=home` lẫn `inboxMode=local` của Codex!).
-- Sinh `event_id = sha256(agentId + turnId + outcome)`, ký header `X-SLP-Signature: HMAC-SHA256(secret, timestamp + body)`, POST lên Worker `/events`.
+- Paseo ≥ 0.18 cho `agent.create.before` chỉnh `metadata` và `agent.turn.after` đọc `agent.metadata`, bắt được **mọi provider** (không bị giới hạn chỉ Claude).
+- `slp.ps1`/`slp.sh` truyền `SLP_PROJECT`, `SLP_ROLE`, `SLP_NAME`, `SLP_TASK`, `SLP_ORIGIN`, `SLP_REPORT`, `SLP_HOME` qua `--env`; plugin chép vào `metadata["slp"]`. Agent không có `metadata.slp` thì thoát ngay (`0` mạng).
+- Sink mặc định là `outbox` cho luồng Itsaplan; chỉ khi cấu hình `sink: "worker"` plugin mới đọc tóm tắt report và POST trực tiếp lên Cloudflare Worker.
+- Ở sink `worker`, plugin đọc tối đa một phần đầu report (bounded), sinh `event_id` ổn định theo `turnId` (hoặc UUID khi thiếu `turnId`), ký `X-SLP-Signature: HMAC-SHA256(secret, timestamp + body)` và POST `/events`.
 
 ### Mảnh 2 — Cloudflare Worker + D1
 Hai bảng tối giản:

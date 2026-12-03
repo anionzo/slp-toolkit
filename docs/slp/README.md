@@ -88,7 +88,7 @@ Khi chạy thật (không `-DryRun` / `--dry-run`), `slp` kiểm tra nhanh `pase
 - Mặc định `inboxMode = home` (`<SLP_HOME>/projects/<tên>/inbox/`), giữ repo project sạch 100%.
 - Với provider chạy sandbox chặt như **Codex** (`auto-review` / `workspace-write`), script **tự động** chọn `inboxMode = local` (`<repo>/.slp/inbox/`, tự thêm `.slp/` vào `.git/info/exclude` để không chạm `.gitignore` của team). Bạn cũng có thể chủ động đặt `slp inbox <project> -Mode local|home` (`--mode` trên macOS/Linux) hoặc ghi đè 1 lần lúc `run` bằng `-Inbox local|home` (`--inbox`).
 - Dọn `inbox` sau khi nghiệm thu hoặc trước khi `paseo send` lượt mới cho Peer cũ: `slp inbox <project> -Archive` (`--archive`) sẽ chuyển các file cũ sang `inbox/archive/YYYY-MM/` để tránh ghi đè báo cáo và giữ `inbox/` gọn nhẹ.
-- Mọi lệnh `run` đều gắn đủ 4 nhãn Paseo (`slp-project`, `slp-task`, `slp-origin`, `slp-report`) để Lead, Supervisor và Event-Bridge đọc đúng báo cáo bất kể `home` hay `local`.
+- Mọi lệnh `run` đều gắn đủ 4 nhãn Paseo (`slp-project`, `slp-task`, `slp-origin`, `slp-report`) để Lead/Supervisor tra cứu, đồng thời truyền biến `SLP_*` để plugin Event-Bridge chép vào `metadata["slp"]` và đọc đúng báo cáo bất kể `home` hay `local`.
 
 **Chế độ `Rigour: high` (Foundational Thinking + Statecharts + Invariants):**
 - Với task rủi ro cao (concurrency, state machine, webhook/retry, auth, billing, thiết kế mù), khai báo các bất biến cốt lõi trong `protocol.md` và chạy `slp run <project> ... -Rigour high` (`--rigour high`).
