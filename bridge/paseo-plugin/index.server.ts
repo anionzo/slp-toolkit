@@ -197,7 +197,7 @@ function readDeadLetters(): DeadLetterRecord[] {
       .map((line) => {
         try { return JSON.parse(line) as DeadLetterRecord; } catch { return null; }
       })
-      .filter((x): x is DeadLetterRecord => Boolean(x?.payload?.event_id && x.endpoint));
+      .filter((x): x is DeadLetterRecord => Boolean(x?.payload?.event_id && x.endpoint && typeof x.payload.project === "string"));
   } catch {
     return [];
   }
