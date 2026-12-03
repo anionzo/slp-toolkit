@@ -1,6 +1,6 @@
 # Cầu nối Itsaplan ↔ SLP (cloud giao việc, Paseo chạy ở máy)
 
-Trạng thái: **thiết kế, chưa có code**. Phiên bản 3, 2026-12-03 (sửa theo hai vòng review độc lập của Grok 4.7, báo cáo `review-itsaplan-bridge` và `review-itsaplan-bridge-r2` trong inbox SLP của project `slp-toolkit`). Ghi chép nghiên cứu, quyết định đã chốt và việc tiếp theo: [`itsaplan-notes.md`](itsaplan-notes.md).
+Trạng thái: **thiết kế, chưa có code**. Phiên bản 3.1, 2026-12-03 (sửa theo hai vòng review độc lập của Grok 4.7, báo cáo `review-itsaplan-bridge` và `review-itsaplan-bridge-r2` trong inbox SLP của project `slp-toolkit`; 3.1 vá ba chỗ còn hở của v3: `git pull` lỗi, dừng phiên CHỜ, `canceled` ở mọi trạng thái). Ghi chép nghiên cứu, quyết định đã chốt và việc tiếp theo: [`itsaplan-notes.md`](itsaplan-notes.md).
 
 ## 1. Mục tiêu và phạm vi
 
@@ -76,6 +76,7 @@ Itsaplan ── claim / heartbeat / result / GET run (REST, x-api-key) ──┐
   - Role: work_items read/edit, documents read/edit (sync doc ở P1), ai_agents read (cần cho `GET /agent-runs/:runId`, K12). Không có quyền delete.
 - **Cách tạo run cho Peer (chốt một cách):** người dùng **delegate** issue cho `slp-peer-<máy>`. Kéo vào Ready chỉ là trạng thái hiển thị, không tạo run. Muốn "kéo vào Ready là chạy" thì thêm schedule `status` trên column Ready cho agent đó; đây là tùy chọn, không phải mặc định.
 - **Done → Knowns `done`:** schedule `status` trên column Done cho `slp-lead-<máy>`. Run trigger `status` vào Done được bridge xử lý không cần agent (mục 6.3). Bridge tự đổi column thì không sinh run (K13 `notActor`).
+- **Canceled → đóng phiên:** schedule `status` trên column Canceled cho `slp-lead-<máy>`. Nút Stop chỉ dừng được run đang giữ (heartbeat trả `canceled`, K2); phiên CHỜ không còn run nào nên bridge không thấy Stop. Muốn bỏ việc đang CHỜ thì kéo issue vào Canceled (mục 6.3).
 
 ## 5. Thành phần thêm vào kho này
 
@@ -138,9 +139,10 @@ Hai đối tượng có trạng thái riêng: **run** (một lượt việc củ
 CLAIMED
    ├─ runId đã có trong state (claim lại sau khi lease hết) → chỉ cập nhật attempt, tiếp tục ở trạng thái đã lưu
    ├─ trigger status vào Done        → DONE_ISSUE (mục 6.3)
+   ├─ trigger status vào Canceled    → CANCEL_ISSUE (mục 6.3)
    ├─ issue đã có phiên đang sống    → FOLLOW_UP
    └─ còn lại                        → RESOLVE
-RESOLVE      issue → project → task Knowns. Lỗi (project lạ, thiếu knowns_ref, git pull lỗi)
+RESOLVE      issue → project → task Knowns. Lỗi (project lạ, thiếu knowns_ref, git pull --ff-only lỗi)
              → comment lý do + Blocked → RESULTED(failed)
 LOCK_WAIT    khóa ghi project đang bị phiên khác giữ → column Queued, chờ
 PRE_DISPATCH ghi state {runId, attempt, name = slp-<runId>, dispatchedAt = now} TRƯỚC khi gọi slp
@@ -149,10 +151,11 @@ DISPATCHED   paseo ls --label slp-name=slp-<runId> --json: có agent thì lấy 
              ghi agentId vào state NGAY khi có; tạo phiên {issueId → agentId}
 FOLLOW_UP    ghi state {runId, attempt, dispatchedAt = now}; paseo send <agentId> --prompt-file <nội dung run>
 WATCHING     paseo wait <agentId>
-   │  heartbeat → canceled : paseo stop + archive, đóng phiên, nhả khóa (không gửi result)
+   │  heartbeat → canceled : xem bảng Stop bên dưới
    │  heartbeat → null     : GET /agent-runs/:runId
    │       pending, attempt mới      : run đã bị claim lại ở chỗ khác của chính bridge → bỏ vòng này
-   │       success/failed/canceled   : xử lý như kết thúc, không chờ claim
+   │       success/failed            : xử lý như kết thúc, không chờ claim
+   │       canceled                  : như heartbeat → canceled
 REPORTING    report mtime > dispatchedAt ?
    │  RESULT                           : comment 6 ô + In review → RESULTED(success), phiên đóng
    │  CHALLENGE / DECISION_REQUEST /
@@ -162,15 +165,27 @@ REPORTING    report mtime > dispatchedAt ?
 RESULTED     gửi result; state run = done
 ```
 
+**Stop (`canceled`) ở mọi trạng thái.** `beat` có thể nhận `canceled` (heartbeat, hoặc `GET /agent-runs/:runId` sau `null`) ở bất kỳ bước nào từ CLAIMED tới RESULTED. Không bao giờ gửi result cho run đã canceled (K3: `finishRun` trả 404). Sau mỗi nhánh: state run = done.
+
+| Đang ở | Làm gì |
+|---|---|
+| CLAIMED, RESOLVE, LOCK_WAIT | Chưa có agent: bỏ chỗ chờ khóa (nếu có), không `paseo stop`. Không đụng phiên khác đang giữ khóa |
+| PRE_DISPATCH, DISPATCHED | Nếu `slp run` đang chạy thì chờ nó trả về. Tìm agent `slp-<runId>` (`paseo ls --label`); có thì `paseo stop` + archive. Đóng phiên nếu đã tạo, nhả khóa |
+| FOLLOW_UP, WATCHING | `paseo stop` + archive, đóng phiên, nhả khóa |
+| REPORTING | `canceled` thắng: vẫn comment report nếu đã đọc xong (để người dùng có kết quả), không gửi result, không đổi column sang In review / Blocked; `paseo archive`, đóng phiên, nhả khóa |
+
 ### 6.2 Phiên
 
 ```text
 ĐANG CHẠY ──run kết thúc, report RESULT─────────────▶ ĐÓNG
     │       ──run kết thúc, câu hỏi / không report───▶ CHỜ
 CHỜ ──người trả lời comment của agent (run mới, K13)─▶ ĐANG CHẠY (FOLLOW_UP)
-    ──Stop / Done trên cloud────────────────────────▶ ĐÓNG
+    ──kéo vào Done / Canceled (run status, mục 6.3)─▶ ĐÓNG
+ĐANG CHẠY ──Stop trên run đang giữ (bảng Stop)───────▶ ĐÓNG
 ĐÓNG: paseo archive (theo luật SLP), nhả khóa ghi project
 ```
+
+Phiên CHỜ không có run nào đang giữ, nên nút Stop trên cloud không tới được bridge; đường đóng phiên CHỜ là kéo issue vào Done hoặc Canceled (cần schedule `status` của `slp-lead-<máy>`, mục 4).
 
 Phiên CHỜ **giữ khóa ghi** của project: agent có thể còn thay đổi chưa commit trong working tree, nên Peer khác không được ghi vào. Bảng Blocked trên cloud cho thấy phiên đang chờ ai.
 
@@ -183,13 +198,15 @@ Bất biến (mỗi cái một test):
 6. Bridge không sinh run cho chính nó: comment không @, đổi column bằng user của agent (K13).
 7. State ghi trước, tác dụng phụ sau; một writer ghi state.
 
-Khởi động lại: **recover chạy trước vòng claim.** Với mỗi run chưa `done`: heartbeat với attempt đã lưu. OK thì tiếp tục từ trạng thái đã lưu (PRE_DISPATCH/DISPATCHED thì tìm agent theo tên trước). `canceled` thì đóng phiên. `null` thì đọc `GET /agent-runs/:runId`. Lease đã hết mà chưa ai claim thì heartbeat cũ vẫn gia hạn được (K2). Máy ngủ lâu hơn lease mà claim chạy trước heartbeat thì run quay lại với attempt mới; bước CLAIMED nhận ra runId và chỉ cập nhật attempt, nhưng mỗi lần như vậy tốn một attempt trong `maxAttempts` (mặc định 3, tăng trong God mode, mục Background jobs).
+Khởi động lại: **recover chạy trước vòng claim.** Với mỗi run chưa `done`: heartbeat với attempt đã lưu. OK thì tiếp tục từ trạng thái đã lưu (PRE_DISPATCH/DISPATCHED thì tìm agent theo tên trước). `canceled` thì xử lý theo bảng Stop ở trạng thái đã lưu. `null` thì đọc `GET /agent-runs/:runId`. Lease đã hết mà chưa ai claim thì heartbeat cũ vẫn gia hạn được (K2). Máy ngủ lâu hơn lease mà claim chạy trước heartbeat thì run quay lại với attempt mới; bước CLAIMED nhận ra runId và chỉ cập nhật attempt, nhưng mỗi lần như vậy tốn một attempt trong `maxAttempts` (mặc định 3, tăng trong God mode, mục Background jobs).
 
 Khóa: file `<SLP_HOME>/cloud/locks/<project>.lock` chứa `{pid, host, issueId, agentId, since}`, tạo bằng `open(..., 'wx')`. Khóa là mồ côi chỉ khi cùng host, pid không còn sống và phiên ghi trong khóa đã ĐÓNG; khác host thì không tự gỡ.
 
-### 6.3 Done trên cloud
+### 6.3 Done / Canceled trên cloud
 
 Run trigger `status` vào column Done (schedule của `slp-lead-<máy>`): nếu issue còn phiên sống thì comment "đóng khi agent còn chờ", `paseo stop` + archive, đóng phiên; rồi `knowns task edit <id> -s done` với note "closed via cloud by <user>" và RESULTED(success). Người kéo Done là người dùng, nên đây vẫn là cổng duyệt của người dùng.
+
+Run trigger `status` vào column Canceled (schedule của `slp-lead-<máy>`): nếu issue còn phiên sống (CHỜ hoặc đang chạy) thì `paseo stop` + archive, comment "đã hủy trên cloud, agent đã dừng", đóng phiên, nhả khóa; không đổi trạng thái task Knowns (người dùng tự quyết); RESULTED(success). Không có phiên thì chỉ RESULTED(success).
 
 ## 7. Ánh xạ dữ liệu
 
@@ -201,6 +218,7 @@ Run trigger `status` vào column Done (schedule của `slp-lead-<máy>`): nếu 
 | Delegate cho `slp-peer-<máy>` | `slp run` cho Peer |
 | Delegate hoặc @ `slp-lead-<máy>` | Lead đang mở (tra `slp session <tên>`): `paseo send`. Không có: `slp run -Role lead` |
 | Người kéo vào Done (có schedule status) | Mục 6.3: đóng phiên nếu còn, rồi `knowns task edit <id> -s done`, note "closed via cloud by <user>" |
+| Người kéo vào Canceled (có schedule status) | Mục 6.3: dừng và đóng phiên nếu còn; Knowns giữ nguyên |
 | Comment theo `Loại:` | Report 6 ô; field `report_kind`, `candidate_sha` |
 | Doc ghim | protocol, overview, decision accepted, memory có tag `sync:cloud` |
 
@@ -210,7 +228,7 @@ Trạng thái: Knowns giữ `in-progress` / `in-review`; cloud giữ Ready / Que
 
 - Mỗi máy là hai external agent riêng, key riêng. Việc đi tới máy nào do issue được delegate cho agent nào; claim dùng `FOR UPDATE SKIP LOCKED` theo agent nên không có hai máy cùng nhận một run.
 - Mỗi project thuộc một máy. Nhận việc của project không có trong `cloud.json` thì RESULTED(failed, "máy này không có project").
-- Knowns qua git: trước khi giao việc chạy `git pull --ff-only` ở repo chứa task (tắt bằng `knownsPull: false` khi chỉ có một máy). Pull lỗi thì comment + Blocked, giữ run; không tự merge.
+- Knowns qua git: trước khi giao việc chạy `git pull --ff-only` ở repo chứa task (tắt bằng `knownsPull: false` khi chỉ có một máy). Pull lỗi thì RESOLVE kết thúc run bằng `failed` + comment lý do + Blocked (mục 6.1). Không giữ run: run còn `pending` sẽ chặn mọi run sau của agent trên issue đó (`runTurn`, K15). Người dùng sửa repo rồi delegate lại; không tự merge.
 - `slp-cloud doctor` kiểm `paseo`, `knowns`, `git`, `node`, đường dẫn trong `projects.json`, key hợp lệ, **role đủ quyền** (gọi thử `GET /agent-runs/:id` và `get_project`), cờ `delegationDelaySec` / `triggerOnMention` của agent.
 
 ## 9. Windows, Linux, macOS
@@ -243,8 +261,8 @@ Trạng thái: Knowns giữ `in-progress` / `in-review`; cloud giữ Ready / Que
 | R4 | `paseo wait` trả về khi Peer dừng để hỏi | Run kết thúc `success` + Blocked, phiên CHỜ giữ agent; người trả lời sinh run mới, bridge `paseo send` vào cùng agent (mục 6) |
 | R5 | Plugin không thấy project (K7) | `--env SLP_*` + `agent.create.before` → metadata; thử ở P0; luồng chính không phụ thuộc plugin |
 | R6 | Bridge chết quá số lần lease cho phép | Run fail rõ trên cloud; tăng `maxAttempts` nếu cần |
-| R7 | Knowns nhiều máy lệch nhau | `git pull --ff-only` trước khi giao; lỗi thì dừng |
-| R8 | Phiên CHỜ lâu chiếm khóa ghi của project | Chủ ý, vì agent có thể còn thay đổi chưa commit. Hiện rõ trên cloud (Blocked); người dùng trả lời, Stop hoặc kéo Done |
+| R7 | Knowns nhiều máy lệch nhau | `git pull --ff-only` trước khi giao; lỗi thì run `failed` + Blocked, sửa xong delegate lại |
+| R8 | Phiên CHỜ lâu chiếm khóa ghi của project | Chủ ý, vì agent có thể còn thay đổi chưa commit. Hiện rõ trên cloud (Blocked); người dùng trả lời, kéo Done hoặc Canceled (Stop không tới được phiên CHỜ, mục 6.2) |
 | R9 | Việc giao trực tiếp trên máy không lên cloud nếu plugin không chạy | Plugin là đường duy nhất cho loại việc này; `doctor` kiểm plugin đã cài và outbox có sự kiện |
 
 ## 12. Các giai đoạn
@@ -254,7 +272,7 @@ Trạng thái: Knowns giữ `in-progress` / `in-review`; cloud giữ Ready / Que
 | P0 | Cấu hình cloud mục 4. `slp run -Json/--json` + `--env SLP_*`. Plugin đọc metadata, sink outbox. Dòng "commit không ghi công AI" trong `lead.md`. Khung `bridge/itsaplan` + `doctor` | `doctor` OK trên Windows; `slp.ps1 run … -DryRun -Json` và `bash slp.sh run … --dry-run --json` in JSON hợp lệ; plugin ghi `{agentId, turnId, outcome, project}` vào outbox |
 | P1 | Máy → cloud: `outbound`, `report`, `sync` doc/memory, thử 1 project. Việc giao trực tiếp trên máy lên cloud qua outbox của plugin | Peer xong thì issue có comment 6 ô và đúng column theo `Loại:`; việc `slp run` giao tay cũng hiện trên cloud; chạy lại không trùng; cloud chết thì outbox giữ, sống lại thì đẩy tiếp |
 | P2 | Cloud → máy: `recover`, `beat`, `inbound`, `lock`, `resolve`, phiên | Delegate issue thì Peer chạy; kill bridge ở từng trạng thái rồi bật lại không có agent trùng; Stop trên cloud dừng agent; việc thứ hai cùng project vào Queued; Peer hỏi thì run kết thúc, người trả lời thì câu trả lời đi vào đúng agent cũ |
-| P3 | Lead qua @mention, Done → Knowns `done`, thêm máy Linux | Máy Linux nhận đúng việc của project của nó |
+| P3 | Lead qua @mention, Done → Knowns `done`, Canceled → đóng phiên, thêm máy Linux | Máy Linux nhận đúng việc của project của nó; kéo Canceled khi phiên CHỜ thì agent dừng và khóa được nhả |
 | P4 | (tùy chọn, repo itsaplan) cho cấu hình `ROUND_CAP` theo workflow (SLP muốn 2), tách block verdict trước khi cắt output | Send-back dừng ở số vòng cấu hình; verdict không mất khi output dài hơn trần |
 
-Test chính: chết ở mỗi trạng thái của mục 6 rồi khởi động lại; lease hết nhưng chưa ai claim; lease hết và đã claim lại (chỉ cập nhật attempt); heartbeat `null` vì run đã xong; `canceled` ở LOCK_WAIT / WATCHING / phiên CHỜ; Done khi phiên còn CHỜ; report cũ trùng tên; reply của người trên issue đang có agent; khóa mồ côi cùng host / khác host; project không có trong sổ; thiếu `knowns_ref`; `git pull` lỗi; đường dẫn có dấu cách và tiếng Việt trên Windows.
+Test chính: chết ở mỗi trạng thái của mục 6 rồi khởi động lại; lease hết nhưng chưa ai claim; lease hết và đã claim lại (chỉ cập nhật attempt); heartbeat `null` vì run đã xong; `canceled` ở từng dòng của bảng Stop (gồm REPORTING và lúc `slp run` đang chạy); kéo Canceled và kéo Done khi phiên còn CHỜ; report cũ trùng tên; reply của người trên issue đang có agent; khóa mồ côi cùng host / khác host; project không có trong sổ; thiếu `knowns_ref`; `git pull` lỗi; đường dẫn có dấu cách và tiếng Việt trên Windows.
