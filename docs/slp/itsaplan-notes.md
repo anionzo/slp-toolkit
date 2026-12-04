@@ -102,7 +102,20 @@ Nguyên văn bài giao và báo cáo của cả hai vòng: [`itsaplan-reviews/`]
   ITSAPLAN_URL=http://<instance>:3100 ITSAPLAN_API_KEY=<key> SLP_HOME=<kho-điều-phối> \
     node bridge/itsaplan/bootstrap.mjs --team <teamId> [--key SLP] [--name Supervision] [--status in-progress,in-review] [--dry-run]
   ```
-  Chưa làm: task trong Knowns riêng của từng project (daotao, knowns…); task đã `done` không bị gỡ khỏi cloud khi chạy lại.
+  Chưa làm: task đã `done` không bị gỡ khỏi cloud khi chạy lại (tạm chuyển tay bằng MCP `update_issue`).
+
+- **Mirror Knowns riêng của từng project** (2026-12-04): `bridge/itsaplan/mirror-project.mjs` — giống bootstrap nhưng cho một repo có `.knowns/` riêng, tạo một cloud project cho mỗi repo (8 column + 4 field giống nhau), mirror **mọi trạng thái** (`todo` → Ready, `in-progress` → Running, `in-review` → In review, `blocked` → Blocked, `done` → Done, `cancelled` → Canceled). Đã chạy cho 8 repo: `DAOTAO` (18 issue), `CTTSV` (86), `CONST` (24), `CSDL2` (0 task, 4 doc), `HYBCD` (24), `SHDK` (2), `PIVISA` (1), `CDDB` (986 task, 356 doc — project lớn nhất). Key `CSDL` đã bị team khác dùng nên cosodulieudungchung lấy `CSDL2`.
+
+  ```bash
+  ITSAPLAN_URL=https://<instance> ITSAPLAN_API_KEY=<key> \
+    node bridge/itsaplan/mirror-project.mjs --team <teamId> --repo <đường-dẫn-repo> \
+      --key DAOTAO --name daotao [--statuses todo,in-progress,...] [--concurrency 3] [--dry-run]
+  ```
+
+  Bẫy đã gặp khi mirror:
+  - `knowns task list --json --status <s>` trả **`null`** (không phải `[]`) khi không có task nào ở status đó — phải `?? []`.
+  - Server chịu tải kém ở concurrency 8: hàng loạt call trả response không có `result` (lỗi in ra là `undefined`). Concurrency 3 + retry backoff mũ (5 lần) thì sạch. Script mặc định retry cả response không đúng dạng, không chỉ lỗi mạng.
+  - Repo báo "config needs migrating" (vd. pi-visage) vẫn đọc được task/doc bình thường.
 
 Chưa làm:
 1. **`bridge/itsaplan`** (P1–P2 trong thiết kế): claim, heartbeat, máy trạng thái run/phiên, khóa, outbox → cloud, `doctor`, service Windows/Linux, test.
