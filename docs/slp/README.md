@@ -35,7 +35,7 @@ Ba thành phần:
 
 **Nguyên tắc:**
 1. **File là nguồn sự thật.** Tin nhắn chỉ để báo và trỏ tới file. Khi context bị compact, thông tin không nằm trong file sẽ mất.
-2. **Bất đồng bộ.** Không agent nào ngồi chờ agent khác; xong thì ghi báo cáo và kết thúc lượt, nhạc trưởng được báo tự động qua `paseo wait`.
+2. **Bất đồng bộ.** Không agent nào ngồi chờ agent khác; xong thì ghi báo cáo, `paseo send` một dòng báo Lead và Supervisor (ID có sẵn trong prompt) rồi kết thúc lượt. `paseo wait` chạy nền của Lead là dự phòng.
 3. **Báo cáo chung cho mọi provider:** `<SLP_HOME>/projects/<tên>/inbox/<agent>-report.md`. Không phụ thuộc kênh nhắn tin riêng của một CLI nào.
 4. **Cổng duyệt của người dùng:** sửa contract, merge, xóa dữ liệu, deploy, đóng task `done`.
 
@@ -99,6 +99,7 @@ Khi chạy thật (không `-DryRun` / `--dry-run`), `slp` kiểm tra nhanh `pase
 - **Mặc định (không `-Worktree` / `--worktree`)**: thư mục chạy là repo project; Lead và Peer commit thẳng lên nhánh làm việc (vd. `dev`).
 - `-Worktree` / `--worktree` **chỉ dùng khi người dùng yêu cầu**: một worktree dùng chung duy nhất do Paseo tạo trong project (`paseo workspace create --isolation worktree`, slug `slp-<project>`, nhánh `slp/<project>`). Không tự `git worktree add` trong repo.
 - Không tạo worktree/nhánh/workspace riêng cho từng agent. Agent xong việc thì `paseo archive <id>` (không `paseo delete`) để giữ lịch sử và tái sử dụng qua `paseo send`.
+- **Bài giao việc quyết chỗ làm:** khi người dùng đã dựng sẵn worktree cho một đợt việc, Lead ghi worktree + nhánh vào dòng `Scope · Work in` của bài giao việc; Peer chỉ làm ở đó, bài giao việc đè mọi chỉ dẫn chung về thư mục làm việc (kể cả prompt của `slp run`). Agent vẫn được khởi chạy ở repo.
 - Sau khi tạo, script kiểm `cwd` agent trả về; sai thì stop + archive ngay. Không giao việc bằng `paseo run` trực tiếp từ bên trong một agent Paseo vì Paseo sẽ bỏ qua `--cwd`.
 
 ## 5. Tích hợp Knowns (tùy chọn)
@@ -138,7 +139,8 @@ Handoff **không** phải nghi thức cho mọi Peer xong việc — báo cáo 6
 
 | Cơ chế | Dùng cho | Trạng thái |
 |---|---|---|
-| `paseo wait <id>` chạy nền | Mọi agent trên Paseo, mọi provider | Khuyến nghị mặc định |
+| Peer tự `paseo send <id> --no-wait "<Loại> - <trạng thái> - report: <file>"` | Báo Lead (session gọi `slp run`) và Supervisor đang hoạt động trong `agents.md`; `slp run` đưa sẵn ID + đường dẫn Paseo vào prompt | **Bắt buộc**, cơ chế đánh thức chính |
+| `paseo wait <id>` chạy nền | Mọi agent trên Paseo, mọi provider | Dự phòng khi tin nhắn không tới |
 | Lệnh shell chạy nền (`claude -p`, `agy -p`, `opencode run`) | Worker chạy một lần | Khả dụng |
 | Hook `Stop` / plugin Paseo `agent.turn.after` | Báo tất định ra webhook ngoài | Xem `docs/slp/event-bridge.md` |
 

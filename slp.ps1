@@ -390,6 +390,17 @@ function Save-AgentRow([string]$file, $row) {
   [IO.File]::WriteAllLines($file, $lines, $Utf8NoBom)
 }
 
+# Ai cần được báo khi agent mới xong lượt: session gọi `slp run` (Lead) + Supervisor còn hoạt động mới nhất trong agents.md.
+function Get-NotifyTargets([string]$file, [string]$callerId) {
+  $targets = @()
+  if ($callerId) { $targets += [pscustomobject]@{ Id = $callerId; Role = 'lead' } }
+  if (Test-Path $file) {
+    $sup = @(Read-AgentRows $file | Where-Object { $_.Role -eq 'supervisor' -and $_.Id -ne $callerId -and $_.Status -notmatch '(?i)archiv|handed-off|closed|stopped' }) | Select-Object -Last 1
+    if ($sup) { $targets += [pscustomobject]@{ Id = $sup.Id; Role = 'supervisor' } }
+  }
+  return ,$targets
+}
+
 function New-AgentRow([string]$id, [string]$roleName, [string]$agentName, [string]$prov, [string]$mdl, [string]$task, [string]$st) {
   return [pscustomobject]@{ Line = $null; Time = (Get-Date -Format 'yyyy-MM-dd HH:mm'); Name = $agentName; Role = $roleName; Provider = $prov; Model = $mdl; Id = $id; Task = $task; Status = $st }
 }
@@ -698,7 +709,7 @@ switch ($Cmd) {
     "SLP orchestration folder for this project (protocol, agents): $state. " +
     "Inbox folder for this run (mode=$($ib.Mode)): $inboxDir - write your report and any proposal/design files here. " +
     "Short project protocol (test commands, forbidden areas, invariants, anti-patterns): $protoFile - read it once before starting. " +
-    "Project repo: $projPath. Your working directory must be $runDir$wtNote. Work only there. First check your working directory; if it is not $runDir, do not change anything: write a BLOCKED report and end your turn. Never create another worktree, branch-per-agent or Paseo workspace."
+    "Project repo: $projPath. Default working directory: $runDir$wtNote. First check your working directory; if it is not $runDir, do not change anything unless your assignment explicitly designates another worktree or path: write a BLOCKED report and end your turn. Never create another worktree, branch-per-agent or Paseo workspace yourself. For where to work, the assignment is supreme: if it names an existing worktree or branch, that is the only place you work, overriding every general instruction about the working directory (including this prompt)."
     if ($Rigour -eq 'high' -and (Test-Path $RigourSkillPath)) {
       $prompt += " Rigour=high: before coding, read $RigourSkillPath (Foundational Thinking -> Statecharts -> Invariants & Verification) and verify all critical invariants and state transitions."
     }
@@ -710,13 +721,22 @@ switch ($Cmd) {
       $prompt += " This project has no Knowns of its own; read notes/, contract.md, decisions.md, tasks.md in $state (or hub Knowns at $Data if present)."
     }
     if ($knownsTask -and $taskRepo -ne $projPath) {
-      $prompt += " Your task is Knowns task $knownsTask, stored in the Knowns of ANOTHER repo: $taskRepo. Read and update it from there: cd $taskRepo; knowns task $knownsTask --plain. Write code only in $runDir. Follow the Knowns task workflow in your role file (in-progress -> plan/notes -> check ACs -> in-review; never set done)."
+      $prompt += " Your task is Knowns task $knownsTask, stored in the Knowns of ANOTHER repo: $taskRepo. Read and update it from there: cd $taskRepo; knowns task $knownsTask --plain. Write code only in $runDir (or the worktree your assignment designates). Follow the Knowns task workflow in your role file (in-progress -> plan/notes -> check ACs -> in-review; never set done)."
     }
     elseif ($knownsTask) {
       $prompt += " Your task is Knowns task $knownsTask - read it with: knowns task $knownsTask --plain. Follow the Knowns task workflow in your role file (in-progress -> plan/notes -> check ACs -> in-review; never set done)."
     }
     if ($taskFile) { $prompt += " Your task is in $taskFile - read it fully before starting." }
-    $prompt += " When finished, write your report to $reportFile and end your turn; the conductor is notified automatically."
+    # Đánh thức bắt buộc: agent tự `paseo send` báo xong cho Lead (session gọi lệnh) và Supervisor đang hoạt động (theo agents.md);
+    # `paseo wait` chạy nền của Lead chỉ còn là dự phòng.
+    $notify = Get-NotifyTargets (Join-Path $state 'agents.md') $env:PASEO_AGENT_ID
+    if ($notify.Count -gt 0) {
+      $who = ($notify | ForEach-Object { "$($_.Role) $($_.Id)" }) -join ', '
+      $prompt += " When finished, write your report to $reportFile, then BEFORE ending your turn notify each of [$who] (mandatory wake-up; do not rely on the conductor's background paseo wait): paseo send <id> --no-wait `"<Loai> - <one-line status> - report: $reportFile`" (Paseo CLI: $Paseo).$(if ($Role -eq 'peer') { ' This notification is the only paseo command you may run.' }) If it fails, say so in the report and end your turn."
+    }
+    else {
+      $prompt += " When finished, write your report to $reportFile and end your turn; the conductor is notified automatically."
+    }
 
     $cliArgs = @('run', '--no-wait', '--json', '--title', "SLP $projName $Role $Name",
       '--label', "slp=$Role", '--label', "slp-project=$projName", '--label', "slp-name=$Name",

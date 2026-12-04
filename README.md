@@ -128,7 +128,7 @@ Không cần gõ lại `-Provider` / `-Model` ở mỗi lần chạy. Bạn đ�
 
 > **Tương thích sandbox tự động:** Mặc định `inboxMode` là `home` (`<SLP_HOME>/projects/<tên>/inbox/`). Nếu provider hiệu lực là `codex` và bạn chưa ép `inboxMode`, script tự chuyển sang `local` (`<repo>/.slp/inbox/`, tự thêm `.slp/` vào `.git/info/exclude` để không chạm `.gitignore`) nhằm tránh lỗi bị sandbox chặn ghi ngoài `cwd`. Mọi lần `run` đều gắn nhãn Paseo `slp-task`, `slp-origin`, `slp-report` để sẵn sàng nối với Event-Bridge.
 
-Sau khi `run`, nhạc trưởng chạy nền `paseo wait <id>`, nhận thông báo khi agent hoàn thành rồi đọc `<SLP_HOME>/projects/<tên>/inbox/<agent>-report.md`. Giao việc tiếp cho agent cũ: `paseo send <id> --prompt-file <file> --no-wait`.
+Agent xong việc tự `paseo send` báo nhạc trưởng (và Supervisor đã đăng ký trong `agents.md`); nhạc trưởng vẫn chạy nền `paseo wait <id>` làm dự phòng, rồi đọc `<SLP_HOME>/projects/<tên>/inbox/<agent>-report.md`. Giao việc tiếp cho agent cũ: `paseo send <id> --prompt-file <file> --no-wait`.
 
 Lần `run` đầu tiên cho một project sẽ tạo sẵn `projects/<tên>/protocol.md` từ mẫu; **hãy điền file này** (lệnh test, vùng cấm sửa, anti-pattern) trước khi giao việc thật.
 

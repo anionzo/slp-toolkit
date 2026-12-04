@@ -496,6 +496,17 @@ agents_replace_line() {
   SLP_ROW="$3" awk -v n="$2" 'NR == n { print ENVIRON["SLP_ROW"]; next } { print }' "$1" > "$tmp" && mv "$tmp" "$1"
 }
 
+# Ai cần được báo khi agent mới xong lượt: "lead <caller>, supervisor <id>" (session gọi lệnh + Supervisor còn hoạt động mới nhất).
+agents_notify_targets() {
+  local file="$1" caller="$2" out="" sup=""
+  [ -n "$caller" ] && out="lead $caller"
+  if [ -f "$file" ]; then
+    sup="$(agents_rows "$file" | SLP_C="$caller" awk -F"$US" '$4 == "supervisor" && $7 != ENVIRON["SLP_C"] && tolower($9) !~ /archiv|handed-off|closed|stopped/ { id = $7 } END { print id }')"
+  fi
+  if [ -n "$sup" ]; then out="${out:+$out, }supervisor $sup"; fi
+  printf '%s' "$out"
+}
+
 agents_has_id() {
   agents_rows "$1" | SLP_T="$2" awk -F"$US" '$7 == ENVIRON["SLP_T"] { f = 1 } END { exit !f }'
 }
@@ -940,7 +951,7 @@ EOF
     proto_file="$state/protocol.md"
     report_file="$inbox_dir/${name}-report.md"
 
-    prompt="You are SLP $role '$name' for project '$proj' (task_id: $eff_task_id). Role instructions: $role_file - read and follow them first. Handoff instructions: $HANDOFF_SKILL - read and follow them when continuing prior work, replacing another session, approaching context compaction, or stopping mid-task. SLP toolkit folder: $HUB. SLP orchestration folder for this project (protocol, agents): $state. Inbox folder for this run (mode=$ib_mode): $inbox_dir - write your report and any proposal/design files here. Short project protocol (test commands, forbidden areas, invariants, anti-patterns): $proto_file - read it once before starting. Project repo: $proj_path. Your working directory must be ${run_dir}${wt_note}. Work only there. First check your working directory; if it is not $run_dir, do not change anything: write a BLOCKED report and end your turn. Never create another worktree, branch-per-agent or Paseo workspace."
+    prompt="You are SLP $role '$name' for project '$proj' (task_id: $eff_task_id). Role instructions: $role_file - read and follow them first. Handoff instructions: $HANDOFF_SKILL - read and follow them when continuing prior work, replacing another session, approaching context compaction, or stopping mid-task. SLP toolkit folder: $HUB. SLP orchestration folder for this project (protocol, agents): $state. Inbox folder for this run (mode=$ib_mode): $inbox_dir - write your report and any proposal/design files here. Short project protocol (test commands, forbidden areas, invariants, anti-patterns): $proto_file - read it once before starting. Project repo: $proj_path. Default working directory: ${run_dir}${wt_note}. First check your working directory; if it is not $run_dir, do not change anything unless your assignment explicitly designates another worktree or path: write a BLOCKED report and end your turn. Never create another worktree, branch-per-agent or Paseo workspace yourself. For where to work, the assignment is supreme: if it names an existing worktree or branch, that is the only place you work, overriding every general instruction about the working directory (including this prompt)."
     if [ "$rigour" = "high" ] && [ -f "$RIGOUR_SKILL" ]; then
       prompt="$prompt Rigour=high: before coding, read $RIGOUR_SKILL (Foundational Thinking -> Statecharts -> Invariants & Verification) and verify all critical invariants and state transitions."
     fi
@@ -950,14 +961,23 @@ EOF
       prompt="$prompt This project has no Knowns of its own; read notes/, contract.md, decisions.md, tasks.md in $state (or hub Knowns at $DATA if present)."
     fi
     if [ -n "$knowns_task" ] && [ "$task_repo" != "$proj_path" ]; then
-      prompt="$prompt Your task is Knowns task $knowns_task, stored in the Knowns of ANOTHER repo: $task_repo. Read and update it from there: cd $task_repo; knowns task $knowns_task --plain. Write code only in $run_dir. Follow the Knowns task workflow in your role file (in-progress -> plan/notes -> check ACs -> in-review; never set done)."
+      prompt="$prompt Your task is Knowns task $knowns_task, stored in the Knowns of ANOTHER repo: $task_repo. Read and update it from there: cd $task_repo; knowns task $knowns_task --plain. Write code only in $run_dir (or the worktree your assignment designates). Follow the Knowns task workflow in your role file (in-progress -> plan/notes -> check ACs -> in-review; never set done)."
     elif [ -n "$knowns_task" ]; then
       prompt="$prompt Your task is Knowns task $knowns_task - read it with: knowns task $knowns_task --plain. Follow the Knowns task workflow in your role file (in-progress -> plan/notes -> check ACs -> in-review; never set done)."
     fi
     if [ -n "$task_file" ]; then
       prompt="$prompt Your task is in $task_file - read it fully before starting."
     fi
-    prompt="$prompt When finished, write your report to $report_file and end your turn; the conductor is notified automatically."
+    # Đánh thức bắt buộc: agent tự `paseo send` báo xong cho Lead (session gọi lệnh) và Supervisor đang hoạt động (theo agents.md);
+    # `paseo wait` chạy nền của Lead chỉ còn là dự phòng.
+    who="$(agents_notify_targets "$state/agents.md" "${PASEO_AGENT_ID:-}")"
+    if [ -n "$who" ]; then
+      only_cmd=""
+      [ "$role" = "peer" ] && only_cmd=" This notification is the only paseo command you may run."
+      prompt="$prompt When finished, write your report to $report_file, then BEFORE ending your turn notify each of [$who] (mandatory wake-up; do not rely on the conductor's background paseo wait): paseo send <id> --no-wait \"<Loai> - <one-line status> - report: $report_file\" (Paseo CLI: $PASEO).$only_cmd If it fails, say so in the report and end your turn."
+    else
+      prompt="$prompt When finished, write your report to $report_file and end your turn; the conductor is notified automatically."
+    fi
 
     ws_id="$wt_ws"
     if [ -z "$ws_id" ] && [ -d "$run_dir" ]; then
