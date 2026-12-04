@@ -34,7 +34,15 @@ const FIELDS = [
   { name: "report_kind", fieldType: "select", options: ["RESULT", "CHALLENGE", "DECISION_REQUEST", "BLOCKED"] },
 ];
 
-const STATUS_COLUMN = { "in-progress": "Running", "in-review": "In review" };
+const STATUS_COLUMN = {
+  "todo": "Ready",
+  "in-progress": "Running",
+  "in-review": "In review",
+  "blocked": "Blocked",
+  "done": "Done",
+  "cancelled": "Canceled",
+  "canceled": "Canceled",
+};
 const MIRROR_NOTE = "Bản mirror từ Knowns/SLP trên máy. Sửa ở nguồn rồi chạy lại bootstrap; sửa ở đây sẽ bị ghi đè.";
 
 function parseArgs(argv) {
@@ -181,7 +189,7 @@ async function main() {
   const fieldByName = Object.fromEntries((await mcp.call("list_custom_fields", { projectKey: ref })).map((f) => [f.name, f]));
 
   // 4. Tasks from the hub Knowns
-  const tasks = opt.statuses.flatMap((s) => JSON.parse(knowns(home, ["task", "list", "--json", "--status", s])));
+  const tasks = opt.statuses.flatMap((s) => JSON.parse(knowns(home, ["task", "list", "--json", "--status", s])) ?? []);
   const wantLabels = new Set([...Object.keys(registry).map((n) => `project:${n}`), ...tasks.flatMap((t) => projectLabels(t.labels))]);
   const labelByName = Object.fromEntries(setup.labels.map((l) => [l.name, l]));
   for (const name of [...wantLabels].sort()) {
