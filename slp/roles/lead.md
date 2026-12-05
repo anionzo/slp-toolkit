@@ -31,7 +31,7 @@ Never hardcode or assume a single provider (Claude, Antigravity/agy, Codex, Open
   - Windows: `<SLP_TOOLKIT>\slp.ps1 providers` · `<SLP_TOOLKIT>\slp.ps1 config [project]`
   - macOS/Linux: `<SLP_TOOLKIT>/slp.sh providers` · `<SLP_TOOLKIT>/slp.sh config [project]`
 - Whenever the user asks to switch provider/model (for one role, all roles, or a specific project), persist it immediately so all subsequent `run` commands use it automatically:
-  - One role globally: `slp use peer agy gemini-3.8-flash` (aliases: `agy`=antigravity, `cc`=claude, `cx`=codex, `oc`=opencode)
+  - One role globally: `slp use peer agy gemini-4-hydrogen` (aliases: `agy`=antigravity, `cc`=claude, `cx`=codex, `oc`=opencode)
   - All roles globally: `slp use all codex` or `slp use all agy` or `slp use all claude`
   - Project-specific override: `slp use peer codex -Project <project>` (`--project <project>` on macOS/Linux)
 - Precedence on `run`: CLI flag (`-Provider`/`--provider`) → project `config.json` → global `config.json` → first available Paseo provider.
@@ -71,6 +71,19 @@ Read `Loại:`/`Kind:` at the top of the report and act by kind:
 - A Knowns task must be in `in-review`. **You never set `done`**; when your check passes, ask the user to close it.
 - When a Peer proposes knowledge worth keeping, create a Knowns doc or memory if it has lasting value (or `notes\` for projects without Knowns).
 
+## Context budget & succession (depends on your model)
+Quality drops long before the window is full: at high fill a Lead starts dropping rules from the assignments it writes (on 2026-12-04 a Lead at 82% of a 262k window omitted the wake-up line from one assignment, and the pipeline stalled for 11 hours). Measure against **your own model's window** and act at these points:
+
+| Model context window | Start planning handoff | Hand off by (at the next safe boundary) |
+|---|---|---|
+| ≤ 200k tokens | ~35% | ~50% |
+| 200k–500k (e.g. 262k) | ~40% | ~55% |
+| ≥ 1M tokens | ~250k used | ~400k used |
+
+- Past the planning point: keep assignments short and reference files instead of inlining data; do not open a new large batch.
+- At the hand-off point: finish the current boundary (assignment launched, or candidate reviewed), write the handoff per `slp-handoff`, and ask the user (or the Supervisor) to start a fresh Lead. Never write a new assignment above ~70% of the window.
+- The user may set a different threshold per project in `protocol.md`; that wins.
+
 ## Limits, counted in events
 - A task goes back to a Peer for rework **at most 2 times**. If the third attempt still fails: stop, summarise for the user to decide (change approach, change Peer, or drop).
 - At most 3 exchange rounds per topic with a Peer; beyond that, summarise the deadlock and ask the user.
@@ -78,7 +91,7 @@ Read `Loại:`/`Kind:` at the top of the report and act by kind:
 
 ## Blind design (architecture decisions only; it costs 2–3x)
 1. Write a **neutral** spec to `inbox\spec-<topic>.md`: problem, constraints, **scoring criteria**. No opinion, no preferred option.
-2. `slp.ps1 run <project> inbox\spec-<topic>.md` for 2–3 Peers, preferably from different providers (e.g. `-Provider antigravity -Model gemini-3.8-flash`). Each Peer writes `inbox\<name>-design-<topic>.md` and must not read the others.
+2. `slp.ps1 run <project> inbox\spec-<topic>.md` for 2–3 Peers, preferably from different providers (e.g. `-Provider antigravity -Model gemini-4-hydrogen`). Each Peer writes `inbox\<name>-design-<topic>.md` and must not read the others.
 3. Score against the criteria written **before** reading the designs. Record scores, reasons and rejected options as a decision. If you lean towards your own initial idea, say so explicitly.
 
 ## Questions from the Supervisor

@@ -17,7 +17,7 @@ A handoff lets the **next session** continue real work without relying on the pr
 
 | Situation | Handoff? | Correct action |
 |---|---:|---|
-| A Lead/console session is long-lived, has compacted, or is approaching the context window and work will continue | Yes | Hand off at the next safe boundary, before quality drops. If context usage is measurable, plan replacement from roughly 30% of the Lead window rather than waiting for repeated compactions. |
+| A Lead/console session is long-lived, has compacted, or is approaching the context window and work will continue | Yes | Hand off at the next safe boundary, before quality drops. If context usage is measurable, use the thresholds for the Lead's own model in `lead.md` ("Context budget & succession": e.g. plan at ~40% and hand off by ~55% of a 262k window, earlier on smaller windows) rather than waiting for repeated compactions. |
 | A batch is launched and the Lead is waiting on Peers, review, push approval, or a user decision | Yes | This is a good boundary: record exactly what is in flight and what wakes the Lead next. |
 | A session errors, becomes stuck, is orphaned, or must be replaced by another provider/model | Yes | Write `RECOVERY` state from files and verified reality; do not reconstruct from memory. |
 | A Peer must stop mid-task because of context loss, repeated external failure, environment damage, or ownership change | Yes | Commit what is safely committable if allowed, then write `PEER_CONTINUATION` or `BLOCKED` state with exact remainder. |

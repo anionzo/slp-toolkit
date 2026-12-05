@@ -126,6 +126,22 @@ Handoff **không** phải nghi thức cho mọi Peer xong việc — báo cáo 6
 - Xem: `slp session <tên>` (lọc bằng `-Role`, `-Status`). Mở lại: `paseo send <id> --prompt-file <file> --no-wait` rồi `paseo wait <id>`, hoặc `paseo attach <id>`.
 - macOS/Linux: `./slp.sh session ...` với `--role`, `--name`, `--provider`, `--model`, `--task-id`, `--status`.
 
+## 5d. Watchdog không tốn token (`slp watch`)
+
+Sự cố 04→05/12 (csdldc): writer xong lúc 23:04 nhưng bài giao việc thiếu dòng `paseo send`, Lead và Supervisor đều idle; 00:06 daemon Paseo thu hồi runtime agent idle (`Collected idle agent runtime`, trạng thái `closed`) và pipeline đứng 11 giờ. Tin nhắn `paseo send` tới agent `closed` vẫn mở lại được agent, nên chỉ cần **có ai đó gửi**.
+
+`slp watch [<project>]` đọc `paseo ls -g -a --json` (không gọi model): agent SLP đã xong lượt (`idle`/`closed`, chưa archive) có report mới hơn lần hoạt động cuối của agent cha (`labels["paseo.parent-agent-id"]`, tức Lead) quá `-Grace` phút (mặc định 10) ⇒ **CHỜ LEAD**. Agent `running` mà > 90 phút không cập nhật ⇒ cảnh báo. Thêm `-Nudge` / `--nudge` thì `paseo send` một dòng trỏ tới report cho Lead và Supervisor đang hoạt động trong `agents.md`; mỗi report nhắc tối đa 3 lần, cách nhau ≥ 60 phút (trạng thái ở `<SLP_HOME>/watch-state.json`).
+
+Đặt lịch chạy định kỳ:
+
+| Hệ điều hành | Lệnh | Ghi chú |
+|---|---|---|
+| Windows | `.\slp.ps1 watch -Install [-Every 15]` / `-Uninstall` | Task Scheduler của user, `StartWhenAvailable` (chạy bù sau khi máy thức), log `<SLP_HOME>\watch.log` |
+| Linux | `./slp.sh watch --install [--every 15]` / `--uninstall` | Thêm 1 dòng vào `crontab` của user (đánh dấu `# slp-watch <SLP_HOME>`), cần `python3`. Muốn dùng systemd: tạo `~/.config/systemd/user/slp-watch.{service,timer}` gọi `slp.sh watch --nudge` với `OnUnitActiveSec=15min`, rồi `systemctl --user enable --now slp-watch.timer`; máy không đăng nhập thì cần `loginctl enable-linger $USER` |
+| macOS | `./slp.sh watch --install` (cron) | launchd (`~/Library/LaunchAgents/*.plist`, `StartInterval 900`) cũng được; máy sleep thì cron/launchd đều không chạy, dùng `caffeinate -s` hoặc `pmset` nếu cần chạy qua đêm |
+
+Watchdog chỉ đánh thức, không quyết định thay Lead. Agent Paseo phải chạy cùng user với daemon (Paseo Desktop hoặc `paseo daemon`). Hướng phát triển một công cụ xem toàn luồng (cây agent, dòng thời gian, dashboard): [`theo-doi-luong.md`](theo-doi-luong.md).
+
 ## 6. Dùng lại Peer hay tạo mới
 
 | Tình huống | Nên làm |
@@ -141,6 +157,7 @@ Handoff **không** phải nghi thức cho mọi Peer xong việc — báo cáo 6
 |---|---|---|
 | Peer tự `paseo send <id> --no-wait "<Loại> - <trạng thái> - report: <file>"` | Báo Lead (session gọi `slp run`) và Supervisor đang hoạt động trong `agents.md`; `slp run` đưa sẵn ID + đường dẫn Paseo vào prompt | **Bắt buộc**, cơ chế đánh thức chính |
 | `paseo wait <id>` chạy nền | Mọi agent trên Paseo, mọi provider | Dự phòng khi tin nhắn không tới |
+| `slp watch -Install` (lịch hệ điều hành) | Bắt trường hợp tin nhắn không tới và Lead đã idle/closed; nhắc Lead + Supervisor | Khuyến nghị cho mọi hub chạy qua đêm (mục 5d) |
 | Lệnh shell chạy nền (`claude -p`, `agy -p`, `opencode run`) | Worker chạy một lần | Khả dụng |
 | Hook `Stop` / plugin Paseo `agent.turn.after` | Báo tất định ra webhook ngoài | Xem `docs/slp/event-bridge.md` |
 
@@ -162,8 +179,8 @@ Sáu quy tắc tổng hợp từ 17 setup cộng đồng (đã đưa vào `slp/r
 |---|---|---|
 | Nhạc trưởng (Lead) | Model mạnh nhất khả dụng (Opus, Gemini 4 Neon…) | Cần phán đoán; chỉ đọc báo cáo và `git diff`, không đọc toàn bộ code |
 | Peer viết code phức tạp | Sonnet, Gemini 4, hoặc Codex | Tool use ổn định |
-| Peer việc nhỏ / phạm vi rõ | `antigravity/gemini-3.8-flash`, Sonnet, hoặc mini | Nhanh, tiết kiệm |
-| Trinh sát chỉ đọc | Haiku hoặc `gemini-3.8-flash` | Đọc nhiều, trả về ngắn |
+| Peer việc nhỏ / phạm vi rõ | `antigravity/gemini-4-hydrogen`, Sonnet, hoặc mini | Nhanh, tiết kiệm |
+| Trinh sát chỉ đọc | Haiku hoặc `gemini-4-hydrogen` | Đọc nhiều, trả về ngắn |
 | Supervisor | Haiku / Flash, `paseo schedule --every 30m` | Chỉ đọc log & notes |
 | Review độc lập | Khác họ với người viết (vd. viết bằng Claude → review bằng Gemini/Codex) | Bắt lỗi mù điểm của từng họ model |
 
@@ -183,6 +200,6 @@ Sáu quy tắc tổng hợp từ 17 setup cộng đồng (đã đưa vào `slp/r
 
 ## Phụ lục B. Gọi CLI agent trực tiếp (không qua Paseo)
 
-- **Antigravity (`agy`)**: `agy -p "<việc>" --model gemini-3.8-flash-medium --add-dir <SLP_HOME> --dangerously-skip-permissions`
+- **Antigravity (`agy`)**: `agy -p "<việc>" --model gemini-4-hydrogen --add-dir <SLP_HOME> --dangerously-skip-permissions`
 - **Claude Code**: `claude -p "<việc>" --model sonnet`
 - **OpenCode**: `opencode run -m openrouter/<provider>/<model> --format json "<việc>"`

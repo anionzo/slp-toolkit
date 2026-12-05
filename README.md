@@ -85,8 +85,8 @@ Không cần gõ lại `-Provider` / `-Model` ở mỗi lần chạy. Bạn đ�
 
 # 3. Phối nhiều nhà theo vai trò (toàn cục)
 .\slp.ps1 use lead claude                        # Lead dùng Claude
-.\slp.ps1 use peer agy gemini-3.8-flash          # Peer dùng Antigravity Gemini 3.8 Flash
-.\slp.ps1 use supervisor agy gemini-3.8-flash    # Supervisor dùng model nhẹ
+.\slp.ps1 use peer agy gemini-4-hydrogen          # Peer dùng Antigravity Gemini 4 Hydrogen
+.\slp.ps1 use supervisor agy gemini-4-hydrogen    # Supervisor dùng model nhẹ
 
 # 4. Đổi RIÊNG cho một project (không ảnh hưởng project khác)
 .\slp.ps1 use peer codex -Project my-api
@@ -113,6 +113,8 @@ Không cần gõ lại `-Provider` / `-Model` ở mỗi lần chạy. Bạn đ�
 .\slp.ps1 session my-app                                                          # sổ session của project (kể cả đã archive) để đọc tiếp / mở lại
 .\slp.ps1 session my-app add -Role lead -Name lead-chinh                          # đăng ký session hiện tại ($env:PASEO_AGENT_ID)
 .\slp.ps1 session my-app set peer-0412-101500 -Status archived                    # cập nhật trạng thái
+.\slp.ps1 watch                                                                   # watchdog: agent đã xong mà Lead chưa nhặt (không tốn token)
+.\slp.ps1 watch -Install -Every 15                                                # đặt lịch Task Scheduler chạy watch -Nudge mỗi 15 phút
 ```
 ```bash
 # macOS / Linux
@@ -124,6 +126,7 @@ Không cần gõ lại `-Provider` / `-Model` ở mỗi lần chạy. Bạn đ�
 ./slp.sh status my-app
 ./slp.sh session my-app add --role lead --name lead-chinh
 ./slp.sh session my-app
+./slp.sh watch --install --every 15      # cron chạy watch --nudge (cần python3)
 ```
 
 > **Tương thích sandbox tự động:** Mặc định `inboxMode` là `home` (`<SLP_HOME>/projects/<tên>/inbox/`). Nếu provider hiệu lực là `codex` và bạn chưa ép `inboxMode`, script tự chuyển sang `local` (`<repo>/.slp/inbox/`, tự thêm `.slp/` vào `.git/info/exclude` để không chạm `.gitignore`) nhằm tránh lỗi bị sandbox chặn ghi ngoài `cwd`. Mọi lần `run` đều gắn nhãn Paseo `slp-task`, `slp-origin`, `slp-report` để sẵn sàng nối với Event-Bridge.

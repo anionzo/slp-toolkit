@@ -21,6 +21,8 @@
     .\slp.ps1 session <tên> add [<agent-id>] [-Role lead|supervisor|peer] [-Name ..] [-Provider ..] [-Model ..] [-TaskId ..]
                                                             # đăng ký session (mặc định: session Paseo hiện tại = $env:PASEO_AGENT_ID, vai trò lead)
     .\slp.ps1 session <tên> set <agent-id|tên> -Status <đang làm|idle|archived|handed-off|...>
+    .\slp.ps1 watch [<tên>] [-Nudge] [-Grace <phút>]       # watchdog không tốn token: tìm agent đã xong (có report) mà Lead chưa nhặt; -Nudge thì paseo send nhắc Lead + Supervisor
+    .\slp.ps1 watch -Install [-Every <phút>] | -Uninstall  # đặt/gỡ lịch chạy `watch -Nudge` định kỳ (Windows Task Scheduler)
 
   Tùy chọn cho run:
     -Role peer|supervisor|lead                              (mặc định peer)
@@ -34,7 +36,7 @@
     -Worktree [-Base <nhánh>]                               (chỉ khi người dùng yêu cầu: 1 worktree dùng chung do Paseo quản lý)
 #>
 param(
-  [Parameter(Position = 0)][ValidateSet('ls', 'add', 'rm', 'providers', 'models', 'use', 'config', 'inbox', 'run', 'status', 'session', 'help')][string]$Cmd = 'help',
+  [Parameter(Position = 0)][ValidateSet('ls', 'add', 'rm', 'providers', 'models', 'use', 'config', 'inbox', 'run', 'status', 'session', 'watch', 'help')][string]$Cmd = 'help',
   [Parameter(Position = 1)][string]$Arg1,
   [Parameter(Position = 2)][string]$Arg2,
   [Parameter(Position = 3)][string]$Arg3,
@@ -56,7 +58,12 @@ param(
   [switch]$DryRun,
   [switch]$Json,
   [switch]$Reset,
-  [switch]$Archive
+  [switch]$Archive,
+  [switch]$Nudge,
+  [switch]$Install,
+  [switch]$Uninstall,
+  [ValidateRange(1, 1440)][int]$Every = 15,
+  [ValidateRange(0, 1440)][int]$Grace = 10
 )
 $ErrorActionPreference = 'Stop'
 $Utf8NoBom = New-Object Text.UTF8Encoding $false
@@ -77,7 +84,7 @@ function Resolve-PaseoPath {
   if ($cmd) { return $cmd.Source }
   $candidates = @(
     'C:\Program Files\Paseo\resources\bin\paseo.cmd',
-    (Join-Path $env:LOCALAPPDATA 'Programs\Paseo\resources\bin\paseo.cmd'),
+    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\Paseo\resources\bin\paseo.cmd' }),
     '/Applications/Paseo.app/Contents/Resources/bin/paseo',
     '/opt/homebrew/bin/paseo',
     '/usr/local/bin/paseo',
@@ -89,7 +96,7 @@ function Resolve-PaseoPath {
   throw "Không tìm thấy Paseo CLI. Cài Paseo (https://paseo.sh hoặc npm i -g @getpaseo/cli), thêm vào PATH, hoặc đặt biến PASEO_BIN."
 }
 
-$NeedsPaseo = $Cmd -in @('providers', 'models', 'use', 'config', 'run', 'status')
+$NeedsPaseo = $Cmd -in @('providers', 'models', 'use', 'config', 'run', 'status', 'watch')
 $Paseo = if ($NeedsPaseo) { Resolve-PaseoPath } else { 'paseo' }
 
 $ProviderAliases = @{
@@ -628,6 +635,82 @@ switch ($Cmd) {
     if ($rows.Count -eq 0) { Write-Host "Chưa có session nào khớp trong $agentsFile. Đăng ký session hiện tại: .\slp.ps1 session $projName add -Role lead"; break }
     Write-Host ($rows | Select-Object Time, Name, Role, Provider, Model, Id, Task, Status | Format-Table -AutoSize | Out-String -Width 4096).Trim()
     Write-Host "Đọc tiếp: báo cáo inbox\<Tên>-report.md, handoff inbox\handoff-*.md. Mở lại: paseo send <id> --prompt-file <file> --no-wait rồi paseo wait <id> (hoặc paseo attach <id>)."
+    break
+  }
+
+  'watch' {
+    # Watchdog không tốn token: agent đã xong lượt (idle/closed) và có report mới hơn lần hoạt động cuối của agent cha (Lead)
+    # => Lead chưa nhặt kết quả. -Nudge thì paseo send nhắc Lead + Supervisor đang hoạt động (agents.md), mỗi report tối đa 3 lần, cách nhau >= 60 phút.
+    $taskName = 'SLP watch (' + (Split-Path $Data -Leaf) + ')'
+    if ($Uninstall) {
+      Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+      Write-Host "Đã gỡ lịch '$taskName'."; break
+    }
+    if ($Install) {
+      if (-not $IsWin) { throw 'Lịch tự động của slp.ps1 chỉ dùng Windows Task Scheduler. Trên macOS/Linux dùng: ./slp.sh watch --install' }
+      $log = Join-Path $Data 'watch.log'
+      $cmdLine = "`$env:SLP_HOME='$Data'; & '$PSCommandPath' watch -Nudge -Grace $Grace *>&1 | Out-File -FilePath '$log' -Append -Encoding utf8"
+      $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"$cmdLine`""
+      $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $Every) -RepetitionDuration (New-TimeSpan -Days 3650)
+      $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+      $null = Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description "slp watch -Nudge cho SLP_HOME=$Data" -Force
+      Write-Host "Đã đặt lịch '$taskName': mỗi $Every phút chạy watch -Nudge (Grace $Grace phút), log: $log. Gỡ: .\slp.ps1 watch -Uninstall"
+      break
+    }
+
+    $reg = Read-Registry
+    $projFilter = if ($Project) { $Project } else { $Arg1 }
+    $projs = if ($projFilter) { $null = Get-ProjectPath $projFilter; @($projFilter) } else { @($reg.Keys) }
+    $raw = Invoke-Paseo @('ls', '-g', '-a', '--json')
+    $idx = $raw.IndexOf('[')
+    if ($LASTEXITCODE -ne 0 -or $idx -lt 0) { throw "Không đọc được danh sách agent từ Paseo: $raw" }
+    $all = @($raw.Substring($idx) | ConvertFrom-Json | ForEach-Object { $_ })
+    function To-Utc($v) { if ($v -is [datetime]) { return $v.ToUniversalTime() }; return [DateTimeOffset]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime }
+    $byId = @{}; foreach ($a in $all) { $byId[[string]$a.id] = $a }
+    $now = [DateTime]::UtcNow
+    $statePath = Join-Path $Data 'watch-state.json'
+    $wstate = Read-JsonMap $statePath
+    $found = 0; $sent = 0
+    foreach ($p in $projs) {
+      $agentsFile = Join-Path $Data "projects\$p\agents.md"
+      $sups = @(if (Test-Path $agentsFile) { Get-NotifyTargets $agentsFile '' | Where-Object { $_.Role -eq 'supervisor' } })
+      $mine = @($all | Where-Object { $_.labels -and $_.labels.'slp-project' -eq $p -and (To-Utc $_.updatedAt) -gt $now.AddHours(-48) })
+      foreach ($a in $mine) {
+        $agentName = [string]$a.labels.'slp-name'
+        $upd = To-Utc $a.updatedAt
+        if ($a.status -eq 'running') {
+          if (($now - $upd).TotalMinutes -gt 90) { Write-Host ("[{0}] {1} ({2}) đang chạy nhưng {3:N0} phút chưa cập nhật" -f $p, $agentName, $a.shortId, ($now - $upd).TotalMinutes) }
+          continue
+        }
+        if ($a.archivedAt) { continue }
+        $report = if ($a.labels.'slp-report') { [string]$a.labels.'slp-report' } else { Join-Path $Data "projects\$p\inbox\$agentName-report.md" }
+        if (-not $agentName -or -not (Test-Path -LiteralPath $report)) { continue }
+        $rt = (Get-Item -LiteralPath $report).LastWriteTimeUtc
+        if ($rt -lt (To-Utc $a.createdAt)) { continue }
+        $parentId = [string]$a.labels.'paseo.parent-agent-id'
+        $lead = if ($parentId) { $byId[$parentId] } else { $null }
+        if (-not $lead -or $lead.status -eq 'running' -or (To-Utc $lead.updatedAt) -ge $rt -or ($now - $rt).TotalMinutes -lt $Grace) { continue }
+        $found++
+        $msg = "[slp watch] $agentName ($($a.shortId), project $p) đã xong lượt lúc $($rt.ToLocalTime().ToString('dd/MM HH:mm')), report: $report - chưa thấy Lead xử lý. Đọc report và đi tiếp pipeline (nếu cần dừng thì ghi lý do vào handoff)."
+        Write-Host "[$p] CHỜ LEAD: $agentName ($($a.shortId)) xong $($rt.ToLocalTime().ToString('dd/MM HH:mm')), Lead $($lead.shortId) [$($lead.status)] hoạt động cuối $((To-Utc $lead.updatedAt).ToLocalTime().ToString('dd/MM HH:mm'))"
+        if (-not $Nudge) { continue }
+        $key = "$($a.id)|$($rt.Ticks)"
+        $prev = if ($wstate.Contains($key)) { ([string]$wstate[$key]).Split('|') } else { @() }
+        $count = if ($prev.Count -eq 2) { [int]$prev[1] } else { 0 }
+        if ($count -ge 3 -or ($count -gt 0 -and ($now - (To-Utc $prev[0])).TotalMinutes -lt 60)) { continue }
+        # Gửi qua --prompt-file để tiếng Việt không bị vỡ khi đi qua paseo.cmd.
+        $msgFile = [IO.Path]::GetTempFileName()
+        [IO.File]::WriteAllText($msgFile, $msg, $Utf8NoBom)
+        foreach ($target in @($parentId) + @($sups | ForEach-Object { $_.Id } | Where-Object { $_ -ne $parentId })) {
+          $null = Invoke-Paseo @('send', $target, '--prompt-file', $msgFile, '--no-wait')
+          Write-Host "  -> đã nhắc $target (exit $LASTEXITCODE)"
+        }
+        Remove-Item -LiteralPath $msgFile -ErrorAction SilentlyContinue
+        $wstate[$key] = "$($now.ToString('o'))|$($count + 1)"; $sent++
+      }
+    }
+    if ($Nudge) { Write-JsonFile $statePath $wstate }
+    Write-Host ("[{0}] watch: {1} agent chờ Lead, đã nhắc {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $found, $sent)
     break
   }
 

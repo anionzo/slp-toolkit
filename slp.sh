@@ -40,6 +40,9 @@ Cách dùng:
   ./slp.sh session <tên> add [<agent-id>] [--role lead|supervisor|peer] [--name ..] [--provider ..] [--model ..] [--task-id ..]
                                                  Đăng ký session (mặc định: session Paseo hiện tại = $PASEO_AGENT_ID, vai trò lead)
   ./slp.sh session <tên> set <agent-id|tên> --status <đang làm|idle|archived|handed-off|...>
+  ./slp.sh watch [<tên>] [--nudge] [--grace <phút>]   Watchdog không tốn token: agent đã xong (có report) mà Lead chưa nhặt;
+                                                 --nudge thì paseo send nhắc Lead + Supervisor (cần python3)
+  ./slp.sh watch --install [--every <phút>] | --uninstall   Đặt/gỡ cron chạy `watch --nudge` định kỳ (crontab của user)
 
 Tùy chọn cho run:
   --role <peer|lead|supervisor>    Vai trò (mặc định: peer)
@@ -519,7 +522,7 @@ shift || true
 
 mkdir -p "$DATA"
 case "$CMD" in
-  providers|models|use|config|run|status) PASEO="$(resolve_paseo)" ;;
+  providers|models|use|config|run|status|watch) PASEO="$(resolve_paseo)" ;;
   *) PASEO="" ;;
 esac
 
@@ -732,6 +735,125 @@ EOF
       "$PASEO" ls -g | grep -E '^AGENT ID|SLP ' || true
     fi
     [ -z "$proj" ] || echo "Sổ session (kể cả đã archive, để đọc tiếp / mở lại): ./slp.sh session $proj"
+    ;;
+
+  watch)
+    # Watchdog không tốn token: agent đã xong lượt (idle/closed) và có report mới hơn lần hoạt động cuối của agent cha (Lead)
+    # => Lead chưa nhặt kết quả. --nudge thì paseo send nhắc Lead + Supervisor đang hoạt động (agents.md), mỗi report tối đa 3 lần, cách nhau >= 60 phút.
+    proj=""; nudge=0; grace=10; every=15; w_install=0; w_uninstall=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --nudge) nudge=1; shift ;;
+        --grace) grace="${2:-}"; shift 2 ;;
+        --every) every="${2:-}"; shift 2 ;;
+        --install) w_install=1; shift ;;
+        --uninstall) w_uninstall=1; shift ;;
+        --project|-p) proj="${2:-}"; shift 2 ;;
+        --*) die "Cờ không hợp lệ: $1" ;;
+        *) proj="$1"; shift ;;
+      esac
+    done
+    printf '%s' "$grace$every" | grep -Eq '^[0-9]+$' || die "--grace và --every phải là số phút."
+    marker="# slp-watch $DATA"
+    if [ "$w_uninstall" -eq 1 ] || [ "$w_install" -eq 1 ]; then
+      command -v crontab >/dev/null 2>&1 || die "Không có crontab. Dùng systemd timer hoặc launchd (xem docs/slp/README.md, mục watch)."
+      current="$(crontab -l 2>/dev/null | grep -vF "$marker" || true)"
+      if [ "$w_uninstall" -eq 1 ]; then
+        printf '%s\n' "$current" | sed '/^$/d' | crontab -
+        echo "Đã gỡ cron slp watch cho SLP_HOME=$DATA."
+      else
+        line="*/$every * * * * SLP_HOME='$DATA' PATH='$PATH' '$HUB/slp.sh' watch --nudge --grace $grace >> '$DATA/watch.log' 2>&1 $marker"
+        { printf '%s\n' "$current" | sed '/^$/d'; printf '%s\n' "$line"; } | crontab -
+        echo "Đã đặt cron: mỗi $every phút chạy watch --nudge (grace $grace phút), log: $DATA/watch.log. Gỡ: ./slp.sh watch --uninstall"
+      fi
+      exit 0
+    fi
+    command -v python3 >/dev/null 2>&1 && python3 -c "import json" >/dev/null 2>&1 || die "watch cần python3 (macOS: xcode-select --install), hoặc dùng: pwsh ./slp.ps1 watch"
+    if [ -n "$proj" ]; then
+      get_project_path "$proj" >/dev/null; projs="$proj"
+    else
+      projs="$(slp_json reg_ls "$REGISTRY" | grep -v '^EMPTY$' | cut -d'|' -f1 | tr '\n' ' ')"
+    fi
+    sups=""
+    for p in $projs; do
+      s="$(agents_notify_targets "$DATA/projects/$p/agents.md" "" | sed -n 's/^supervisor //p')"
+      [ -z "$s" ] || sups="$sups$p=$s;"
+    done
+    tmp_json="$(mktemp)"
+    "$PASEO" ls -g -a --json > "$tmp_json" 2>&1 || { rm -f "$tmp_json"; die "Không đọc được danh sách agent từ Paseo."; }
+    out="$(PYTHONIOENCODING=utf-8 python3 -X utf8 - "$tmp_json" "$DATA" "$grace" "$nudge" "$projs" "$sups" <<'PY'
+import datetime as dt, json, os, sys, tempfile
+raw_path, data, grace, nudge, projs, sups = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5].split(), sys.argv[6]
+raw = open(raw_path, encoding="utf-8", errors="replace").read()
+agents = json.loads(raw[raw.find("["):]) if "[" in raw else []
+sup = dict(x.split("=", 1) for x in sups.split(";") if "=" in x)
+def utc(s):
+    return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+def local(t):
+    return t.astimezone().strftime("%d/%m %H:%M")
+now = dt.datetime.now(dt.timezone.utc)
+by_id = {a.get("id"): a for a in agents}
+state_path = os.path.join(data, "watch-state.json")
+try:
+    state = json.load(open(state_path, encoding="utf-8"))
+except Exception:
+    state = {}
+found = sent = 0
+for p in projs:
+    for a in agents:
+        lab = a.get("labels") or {}
+        if lab.get("slp-project") != p or not a.get("updatedAt") or utc(a["updatedAt"]) < now - dt.timedelta(hours=48):
+            continue
+        name = lab.get("slp-name", "")
+        if a.get("status") == "running":
+            idle = (now - utc(a["updatedAt"])).total_seconds() / 60
+            if idle > 90:
+                print(f"[{p}] {name} ({a.get('shortId')}) đang chạy nhưng {idle:.0f} phút chưa cập nhật")
+            continue
+        if a.get("archivedAt") or not name:
+            continue
+        report = lab.get("slp-report") or os.path.join(data, "projects", p, "inbox", f"{name}-report.md")
+        if not os.path.isfile(report):
+            continue
+        rt = dt.datetime.fromtimestamp(os.path.getmtime(report), dt.timezone.utc)
+        if rt < utc(a["createdAt"]):
+            continue
+        parent = lab.get("paseo.parent-agent-id", "")
+        lead = by_id.get(parent)
+        if not lead or lead.get("status") == "running" or utc(lead["updatedAt"]) >= rt or (now - rt).total_seconds() < grace * 60:
+            continue
+        found += 1
+        print(f"[{p}] CHỜ LEAD: {name} ({a.get('shortId')}) xong {local(rt)}, Lead {lead.get('shortId')} [{lead.get('status')}] hoạt động cuối {local(utc(lead['updatedAt']))}")
+        if not nudge:
+            continue
+        key = f"{a['id']}|{int(rt.timestamp())}"
+        last, count = (state.get(key, "|0").split("|") + ["0"])[:2]
+        count = int(count or 0)
+        if count >= 3 or (count and (now - utc(last)).total_seconds() < 3600):
+            continue
+        msg = f"[slp watch] {name} ({a.get('shortId')}, project {p}) đã xong lượt lúc {local(rt)}, report: {report} - chưa thấy Lead xử lý. Đọc report và đi tiếp pipeline (nếu cần dừng thì ghi lý do vào handoff)."
+        fd, msg_file = tempfile.mkstemp(suffix=".md")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(msg)
+        for target in [parent] + [s for s in [sup.get(p)] if s and s != parent]:
+            print(f"SEND|{target}|{msg_file}")
+        state[key] = f"{now.isoformat()}|{count + 1}"
+        sent += 1
+if nudge:
+    with open(state_path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False, indent=2)
+print(f"SUMMARY|{found}|{sent}")
+PY
+)" || { rm -f "$tmp_json"; die "watch lỗi: $out"; }
+    rm -f "$tmp_json"
+    printf '%s\n' "$out" | while IFS='|' read -r kind a1 a2 _; do
+      case "$kind" in
+        SEND) "$PASEO" send "$a1" --prompt-file "$a2" --no-wait >/dev/null 2>&1 && echo "  -> đã nhắc $a1" || echo "  -> nhắc $a1 LỖI" ;;
+        SUMMARY) echo "[$(date '+%Y-%m-%d %H:%M')] watch: $a1 agent chờ Lead, đã nhắc $a2" ;;
+        *) printf '%s\n' "$kind${a1:+|$a1}${a2:+|$a2}" ;;
+      esac
+    done
+    printf '%s\n' "$out" | sed -n 's/^SEND|[^|]*|//p' | sort -u | while read -r f; do rm -f "$f"; done
     ;;
 
   session)

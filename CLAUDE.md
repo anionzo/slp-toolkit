@@ -5,5 +5,5 @@
 ## Ghi chú riêng cho Claude Code
 - **Bộ 4 Skill chuẩn mở**: Nằm tại `.agents/skills/` (`hoc-thuat-viet-trinh-bay`, `hoc-thuat-nghien-cuu`, `ky-thuat-thiet-ke-kiem-chung`, `slp-handoff`). Để Claude Code tự nạp, chép chúng vào `~/.claude/skills/` hoặc `.claude/skills/`.
 - **Cấu hình mẫu** (`.claude/settings.json`): `autoCompactWindow: 400000`, `worktree.baseRef: "head"`.
-- **CLI SLP**: `./slp.ps1` (Windows / pwsh) hoặc `./slp.sh` (macOS / Linux) — lệnh chính: `ls`, `add`, `rm`, `providers`, `models`, `use`, `config`, `inbox`, `run`, `status`, `session`.
+- **CLI SLP**: `./slp.ps1` (Windows / pwsh) hoặc `./slp.sh` (macOS / Linux) — lệnh chính: `ls`, `add`, `rm`, `providers`, `models`, `use`, `config`, `inbox`, `run`, `status`, `session`, `watch`.
 - **Tài liệu đầy đủ**: `docs/slp/README.md` và `slp/roles/{lead,peer,supervisor}.md`.
