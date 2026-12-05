@@ -138,15 +138,34 @@ function Get-PaseoProviders {
   if ($LASTEXITCODE -ne 0 -or -not $raw.Trim()) { return @() }
   $idx = $raw.IndexOf('[')
   if ($idx -lt 0) { return @() }
-  try { return @($raw.Substring($idx) | ConvertFrom-Json) } catch { return @() }
+  # ForEach-Object trải mảng: PowerShell 5.1 trả cả mảng JSON thành MỘT phần tử.
+  try { return @($raw.Substring($idx) | ConvertFrom-Json | ForEach-Object { $_ }) } catch { return @() }
 }
 
 function Get-DefaultModeForProvider([string]$prov) {
   switch ($prov) {
     'claude'      { return 'bypassPermissions' }
     'antigravity' { return 'full-access' }
+    'devin'       { return 'bypass' }
     default       { return '' }
   }
+}
+
+# Provider/model/thinking của session Paseo đang gọi lệnh ($env:PASEO_AGENT_ID), hoặc $null.
+$script:CallerSpec = $null; $script:CallerSpecDone = $false
+function Get-CallerAgentSpec {
+  if ($script:CallerSpecDone) { return $script:CallerSpec }
+  $script:CallerSpecDone = $true
+  if (-not $env:PASEO_AGENT_ID -or $env:SLP_NO_CALLER_DEFAULT) { return $null }
+  $raw = Invoke-Paseo @('inspect', $env:PASEO_AGENT_ID, '--json')
+  $idx = $raw.IndexOf('{')
+  if ($LASTEXITCODE -ne 0 -or $idx -lt 0) { return $null }
+  try { $o = $raw.Substring($idx) | ConvertFrom-Json } catch { return $null }
+  $prov = [string]$o.Provider
+  if (-not $prov) { return $null }
+  $id = [string]$o.Id
+  $script:CallerSpec = [pscustomobject]@{ Provider = $prov; Model = [string]$o.Model; Thinking = [string]$o.Thinking; ShortId = $(if ($id.Length -ge 7) { $id.Substring(0, 7) } else { $id }) }
+  return $script:CallerSpec
 }
 
 function Read-JsonMap([string]$path) {
@@ -217,9 +236,17 @@ function Resolve-EffectiveRoleConfig([string]$projName, [string]$roleName, [stri
     if ($cliMode) { $effMode = $cliMode }
     if ($cliThinking) { $effThink = $cliThinking }
   }
+  elseif (($caller = Get-CallerAgentSpec)) {
+    # Không ai cấu hình: dùng đúng provider/model/thinking của session đang gọi (Supervisor/Lead), không gắn cứng model nào.
+    $effProv = $caller.Provider; $effModel = $caller.Model; $effThink = $caller.Thinking; $source = "caller:$($caller.ShortId)"
+    if ($cliModel) { $effModel = $cliModel }
+    if ($cliMode) { $effMode = $cliMode }
+    if ($cliThinking) { $effThink = $cliThinking }
+  }
   else {
     $avail = @(Get-PaseoProviders | Where-Object { $_.status -eq 'available' -and $_.enabled -eq 'Enabled' })
-    $effProv = if ($avail.Count -gt 0) { [string]$avail[0].provider } else { 'claude' }
+    if ($avail.Count -eq 0) { throw "Không có provider nào khả dụng trên Paseo. Kiểm tra: paseo provider ls; hoặc truyền -Provider." }
+    $effProv = [string]$avail[0].provider
     $effModel = $cliModel; $effMode = $cliMode; $effThink = $cliThinking; $source = 'auto'
   }
 

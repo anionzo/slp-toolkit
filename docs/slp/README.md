@@ -64,7 +64,10 @@ Bộ công cụ **không khóa cứng một nhà cung cấp**. Mỗi vai trò (`
 1. Cờ dòng lệnh (`-Provider`/`--provider`, `-Model`/`--model`, `-Mode`/`--mode`, `-Thinking`/`--thinking`) — chỉ tác dụng cho lượt chạy đó. Hỗ trợ cú pháp gộp `provider/model` (vd. `agy/gemini-4-neon`, `codex/gpt-5.4`).
 2. File cấu hình riêng của project: `<SLP_HOME>/projects/<tên>/config.json`.
 3. File cấu hình toàn cục: `<SLP_HOME>/config.json`.
-4. Tự dò provider đang `available` + `Enabled` đầu tiên trong `paseo provider ls --json`.
+4. **Session đang gọi lệnh** (`PASEO_AGENT_ID`, thường là Supervisor/Lead): dùng đúng provider/model/thinking của nó (`slp config` hiện `Source = caller:<id>`). Bộ công cụ không gắn cứng model nào; tắt bằng `SLP_NO_CALLER_DEFAULT=1`.
+5. Tự dò provider đang `available` + `Enabled` đầu tiên trong `paseo provider ls --json` (không có thì báo lỗi, không đoán).
+
+Cài vào một hub đã có (Supervision…) bằng prompt cho agent tự cài: [`cai-vao-hub.md`](cai-vao-hub.md).
 
 **Mode mặc định theo từng provider (khi người dùng không truyền `-Mode` / `--mode`):**
 - `claude`: `bypassPermissions` (để agent đọc/ghi được `<SLP_HOME>` ngoài `cwd`; muốn chặt hơn hãy thêm `SLP_HOME` vào `permissions.additionalDirectories` rồi dùng `-Mode acceptEdits`).

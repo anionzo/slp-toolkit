@@ -34,7 +34,7 @@ Never hardcode or assume a single provider (Claude, Antigravity/agy, Codex, Open
   - One role globally: `slp use peer agy gemini-4-hydrogen` (aliases: `agy`=antigravity, `cc`=claude, `cx`=codex, `oc`=opencode)
   - All roles globally: `slp use all codex` or `slp use all agy` or `slp use all claude`
   - Project-specific override: `slp use peer codex -Project <project>` (`--project <project>` on macOS/Linux)
-- Precedence on `run`: CLI flag (`-Provider`/`--provider`) → project `config.json` → global `config.json` → first available Paseo provider.
+- Precedence on `run`: CLI flag (`-Provider`/`--provider`) → project `config.json` → global `config.json` → **your own session's provider/model/thinking** (the caller, via `$PASEO_AGENT_ID`) → first available Paseo provider. Never hardcode a model in assignments or launch scripts; pass `-Provider/-Model` only when the user or the task asks for a specific one.
 
 ## Assigning work to Peers
 ```powershell

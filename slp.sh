@@ -126,6 +126,7 @@ def norm_spec(raw_p, raw_m=""):
 def default_mode(p):
     if p == "claude": return "bypassPermissions"
     if p == "antigravity": return "full-access"
+    if p == "devin": return "bypass"
     return ""
 
 def load_json(path):
@@ -201,6 +202,7 @@ elif op == "cfg_set_inbox":
     save_json(cfg_path, cfg)
 elif op == "cfg_resolve":
     g_path, p_path, proj_name, role, cli_p, cli_m, cli_mode, cli_think, avail_first = sys.argv[2:11]
+    caller = (sys.argv[11:15] + ["", "", "", ""])[:4]
     g_cfg = load_json(g_path)
     p_cfg = load_json(p_path) if proj_name else {}
     p_e, g_e = get_role_entry(p_cfg, role), get_role_entry(g_cfg, role)
@@ -211,8 +213,10 @@ elif op == "cfg_resolve":
         ep, em, emode, ethink, src = p_e.get("provider",""), cli_m or p_e.get("model",""), cli_mode or p_e.get("mode",""), cli_think or p_e.get("thinking",""), f"project:{proj_name}"
     elif g_e.get("provider"):
         ep, em, emode, ethink, src = g_e.get("provider",""), cli_m or g_e.get("model",""), cli_mode or g_e.get("mode",""), cli_think or g_e.get("thinking",""), "global"
+    elif caller[0]:
+        ep, em, emode, ethink, src = caller[0], cli_m or caller[1], cli_mode, cli_think or caller[2], "caller:" + caller[3][:7]
     else:
-        ep, em, emode, ethink, src = (avail_first or "claude"), cli_m, cli_mode, cli_think, "auto"
+        ep, em, emode, ethink, src = avail_first, cli_m, cli_mode, cli_think, "auto"
     ep, em = norm_spec(ep, em)
     if not emode: emode = default_mode(ep)
     print(f"{ep}|{em}|{emode}|{ethink}|{src}")
@@ -297,7 +301,7 @@ function normSpec(rawP, rawM = "") {
   if (ALIASES[p]) p = ALIASES[p];
   return [p, m];
 }
-function defaultMode(p) { return p === "claude" ? "bypassPermissions" : p === "antigravity" ? "full-access" : ""; }
+function defaultMode(p) { return p === "claude" ? "bypassPermissions" : p === "antigravity" ? "full-access" : p === "devin" ? "bypass" : ""; }
 function loadJson(f) { if (!f || !fs.existsSync(f)) return {}; const s = fs.readFileSync(f, "utf8").trim(); return s ? JSON.parse(s) : {}; }
 function saveJson(f, o) {
   fs.mkdirSync(path.dirname(f), { recursive: true });
@@ -343,7 +347,7 @@ if (op === "norm") {
   cfg.inboxMode = mode;
   saveJson(cfgPath, cfg);
 } else if (op === "cfg_resolve") {
-  const [, gPath, pPath, projName, role, cliP, cliM, cliMode, cliThink, availFirst] = args;
+  const [, gPath, pPath, projName, role, cliP, cliM, cliMode, cliThink, availFirst, callerP = "", callerM = "", callerT = "", callerId = ""] = args;
   const gCfg = loadJson(gPath), pCfg = projName ? loadJson(pPath) : {};
   const ge = getRoleEntry(gCfg, role), pe = getRoleEntry(pCfg, role);
   const [cp, cm] = normSpec(cliP, cliM);
@@ -351,7 +355,8 @@ if (op === "norm") {
   if (cp) { ep = cp; em = cm; emode = cliMode; ethink = cliThink; src = "cli"; }
   else if (pe.provider) { ep = pe.provider; em = cliM || pe.model || ""; emode = cliMode || pe.mode || ""; ethink = cliThink || pe.thinking || ""; src = `project:${projName}`; }
   else if (ge.provider) { ep = ge.provider; em = cliM || ge.model || ""; emode = cliMode || ge.mode || ""; ethink = cliThink || ge.thinking || ""; src = "global"; }
-  else { ep = availFirst || "claude"; em = cliM; emode = cliMode; ethink = cliThink; src = "auto"; }
+  else if (callerP) { ep = callerP; em = cliM || callerM; emode = cliMode; ethink = cliThink || callerT; src = `caller:${callerId.slice(0, 7)}`; }
+  else { ep = availFirst || ""; em = cliM; emode = cliMode; ethink = cliThink; src = "auto"; }
   [ep, em] = normSpec(ep, em);
   if (!emode) emode = defaultMode(ep);
   console.log(`${ep}|${em}|${emode}|${ethink}|${src}`);
@@ -497,6 +502,12 @@ agents_row() {
 agents_replace_line() {
   local tmp="$1.tmp.$$"
   SLP_ROW="$3" awk -v n="$2" 'NR == n { print ENVIRON["SLP_ROW"]; next } { print }' "$1" > "$tmp" && mv "$tmp" "$1"
+}
+
+# Provider|model|thinking|id của session Paseo đang gọi lệnh (Supervisor/Lead) để làm mặc định, không gắn cứng model nào.
+caller_spec() {
+  if [ -z "${PASEO_AGENT_ID:-}" ] || [ -n "${SLP_NO_CALLER_DEFAULT:-}" ] || [ -z "${PASEO:-}" ]; then printf '|||'; return 0; fi
+  "$PASEO" inspect "$PASEO_AGENT_ID" --json 2>/dev/null | slp_json json_fields Provider Model Thinking Id || printf '|||'
 }
 
 # Ai cần được báo khi agent mới xong lượt: "lead <caller>, supervisor <id>" (session gọi lệnh + Supervisor còn hoạt động mới nhất).
@@ -651,9 +662,12 @@ EOF
     printf '%-12s %-14s %-28s %-18s %-10s %s\n' "Role" "Provider" "Model" "Mode" "Thinking" "Source"
     printf '%-12s %-14s %-28s %-18s %-10s %s\n' "----" "--------" "-----" "----" "--------" "------"
     peer_prov=""
+    IFS='|' read -r c_p c_m c_t c_id <<EOF
+$(caller_spec)
+EOF
     for r in lead peer supervisor; do
       IFS='|' read -r ep em emode ethink src <<EOF
-$(slp_json cfg_resolve "$GLOBAL_CONFIG" "$DATA/projects/$proj/config.json" "$proj" "$r" "" "" "" "" "$first_avail")
+$(slp_json cfg_resolve "$GLOBAL_CONFIG" "$DATA/projects/$proj/config.json" "$proj" "$r" "" "" "" "" "$first_avail" "$c_p" "$c_m" "$c_t" "$c_id")
 EOF
       [ "$r" = "peer" ] && peer_prov="$ep"
       printf '%-12s %-14s %-28s %-18s %-10s %s\n' "$r" "$ep" "$em" "$emode" "$ethink" "$src"
@@ -990,9 +1004,13 @@ EOF
 
     raw_prov="$("$PASEO" provider ls --json 2>&1 || true)"
     first_avail="$(printf '%s' "$raw_prov" | slp_json providers_parse first_avail)"
-    IFS='|' read -r eff_p eff_m eff_mode eff_think eff_src <<EOF
-$(slp_json cfg_resolve "$GLOBAL_CONFIG" "$state/config.json" "$proj" "$role" "$cli_p" "$cli_m" "$cli_mode" "$cli_think" "$first_avail")
+    IFS='|' read -r c_p c_m c_t c_id <<EOF
+$(caller_spec)
 EOF
+    IFS='|' read -r eff_p eff_m eff_mode eff_think eff_src <<EOF
+$(slp_json cfg_resolve "$GLOBAL_CONFIG" "$state/config.json" "$proj" "$role" "$cli_p" "$cli_m" "$cli_mode" "$cli_think" "$first_avail" "$c_p" "$c_m" "$c_t" "$c_id")
+EOF
+    [ -n "$eff_p" ] || die "Không có provider nào khả dụng trên Paseo. Kiểm tra: paseo provider ls; hoặc truyền --provider."
 
     if [ "$dry_run" -eq 0 ] && [ -n "$raw_prov" ]; then
       chk="$(printf '%s' "$raw_prov" | slp_json providers_parse check "$eff_p")"
