@@ -129,7 +129,7 @@ Handoff **không** phải nghi thức cho mọi Peer xong việc — báo cáo 6
 - Xem: `slp session <tên>` (lọc bằng `-Role`, `-Status`). Mở lại: `paseo send <id> --prompt-file <file> --no-wait` rồi `paseo wait <id>`, hoặc `paseo attach <id>`.
 - macOS/Linux: `./slp.sh session ...` với `--role`, `--name`, `--provider`, `--model`, `--task-id`, `--status`.
 - **Dòng dõi máy đọc được:** mỗi `run` / `session add` / `session set` ghi thêm một dòng JSON vào `projects/<tên>/sessions.jsonl` (`event` = `created`/`registered`/`status`, `agentId`, `parentId` = session đã gọi `slp run`, `by`, role, provider/model, task, report, `hubId`, `host`). Đủ để dựng lại "session nào tạo agent nào" kể cả khi Paseo đã xóa agent.
-- **Danh tính hub:** `slp hub register [-Name <tên>]` ghi `<SLP_HOME>/hub.json` (hubId, máy, OS, đường dẫn, toolkit remote/commit, ai cài, lúc nào, danh sách project); `slp hub` xem lại. Chạy ngay sau khi cài toolkit vào một hub và mỗi lần cập nhật toolkit. Gom về một nơi trung tâm: kế hoạch cho Itsaplan ở [`itsaplan-slp-registry-plan.md`](itsaplan-slp-registry-plan.md).
+- **Danh tính hub:** `slp hub register [-Name <tên>]` ghi `<SLP_HOME>/hub.json` (hubId, máy, OS, đường dẫn, toolkit remote/commit, ai cài, lúc nào, danh sách project); `slp hub` xem lại. Chạy ngay sau khi cài toolkit vào một hub và mỗi lần cập nhật toolkit.
 
 ## 5d. Watchdog không tốn token (`slp watch`)
 
@@ -199,11 +199,7 @@ Sáu quy tắc tổng hợp từ 17 setup cộng đồng (đã đưa vào `slp/r
 | Agent treo chờ xin quyền | Claude mặc định `bypassPermissions`, Antigravity mặc định `full-access`, Codex dùng `auto-review`; hoặc `paseo attach` |
 | Sai line ending khi chạy `slp.sh` trên macOS/Linux | `.gitattributes` đã khóa `*.sh` ở `LF` |
 
-## Phụ lục A. Phương án dự phòng không dùng Paseo (Windows, bản nháp)
-
-`slp/start.ps1`, `slp/stop.ps1`, `slp/lead.settings.json` khởi chạy Lead/Peer/Supervisor bằng `claude --bg` (chưa kiểm chứng đầy đủ).
-
-## Phụ lục B. Gọi CLI agent trực tiếp (không qua Paseo)
+## Phụ lục. Gọi CLI agent trực tiếp (không qua Paseo)
 
 - **Antigravity (`agy`)**: `agy -p "<việc>" --model gemini-4-hydrogen --add-dir <SLP_HOME> --dangerously-skip-permissions`
 - **Claude Code**: `claude -p "<việc>" --model sonnet`

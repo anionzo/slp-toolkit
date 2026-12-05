@@ -13,8 +13,6 @@ Cập nhật 2026-12-03. Đi kèm thiết kế [`itsaplan-bridge.md`](itsaplan-b
 
 ## 2. Itsaplan: những gì đã kiểm
 
-**Instance đang dùng (2026-12-05):** `https://plan-api.anionzo.io.vn` — chính là repo `anionzo/itsaplan` build và đẩy lên host. MCP: `https://plan-api.anionzo.io.vn/mcp?tools=catalog` (POST không key trả `401` = đang chạy). Key để trong biến môi trường `ITSAPLAN_API_KEY`, không ghi vào repo. Chưa truy cập được thì chạy local từ repo đó (`http://localhost:3100/mcp?tools=catalog`). Kế hoạch bổ sung sổ đăng ký hub/session cho Itsaplan: [`itsaplan-slp-registry-plan.md`](itsaplan-slp-registry-plan.md).
-
 Repo: `anionzo/itsaplan` (fork của `croffasia/itsaplan`). Bun + Turborepo, API Elysia, web Next.js, Drizzle + PostgreSQL. Fork có thêm agent workflows M1–M4 (`apps/api/src/pro/workflows/`), import Asana/Jira, SSO, portal, audit log, tiếng Việt.
 
 ### MCP
@@ -85,8 +83,6 @@ Mẫu cho Codex, opencode, Antigravity, Copilot: xem `docs/runner.md` của itsa
 4. Vòng 2 (`paseo send` cùng agent): 5/6 đã sửa; lỗi mới `runTurn` chặn run reply khi run cũ còn giữ. Sửa thành v3 (run là một lượt, phiên giữ agent).
 6. Rà lại v3 với hai báo cáo: còn ba chỗ hở (mục 8 "`git pull` lỗi thì giữ run" trái RESOLVE và `runTurn`; nút Stop không tới được phiên CHỜ; `canceled` chỉ vẽ ở WATCHING). Sửa thành v3.1: pull lỗi thì run `failed`, column Canceled có schedule `status` để đóng phiên CHỜ, bảng Stop cho mọi trạng thái.
 5. Lead kiểm lại từng phát hiện trong source trước khi sửa; archive agent review sau khi xong.
-
-Nguyên văn bài giao và báo cáo của cả hai vòng: [`itsaplan-reviews/`](itsaplan-reviews/README.md).
 
 ## 6. Trạng thái
 

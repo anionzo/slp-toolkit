@@ -234,18 +234,20 @@ Hãy đọc README.md của repo slp-toolkit tại <đường-dẫn-hoặc-URL-s
   slp-handoff/                   Skill 4: bàn giao ngữ cảnh giữa các session (slp run tự trỏ vào prompt agent mới)
 slp.ps1                          CLI điều phối SLP cho Windows (PowerShell 5.1+) và pwsh đa nền tảng
 slp.sh                           CLI điều phối SLP cho macOS & Linux (bash 3.2+, dùng python3 hoặc node)
-slp/roles/                    lead.md, peer.md, supervisor.md (tiếng Anh, dùng chung mọi provider)
-slp/templates/                protocol.md (<40 dòng), assignment.md (mẫu bài giao việc)
-slp/start.ps1, stop.ps1          Phương án dự phòng Windows không dùng Paseo (claude --bg, bản nháp)
+slp/roles/                       lead.md, peer.md, supervisor.md (tiếng Anh, dùng chung mọi provider)
+slp/templates/                   protocol.md (<40 dòng), assignment.md (mẫu bài giao việc), hub/ (wrapper slp.ps1/slp.sh cho hub)
+bridge/itsaplan/                 Script bootstrap/mirror project lên Itsaplan
 bridge/worker/                   Cloudflare Worker + D1 SQLite ($0 Free Tier): HMAC, dedup, task correlation, cron retry
 bridge/paseo-plugin/             Paseo plugin bắt `agent.turn.after` cho mọi provider
 bridge/README.md                 Hướng dẫn deploy Event-Bridge miễn phí trong 5 phút
 docs/slp/README.md               Tài liệu kiến trúc, quy tắc, phân bổ model, ghi chú Windows/macOS/Linux
 docs/slp/event-bridge.md         Thiết kế kiến trúc cầu nối sự kiện (Statechart + 4 Invariants)
-docs/slp/itsaplan-bridge.md      Thiết kế cầu nối Itsaplan ↔ SLP: cloud giao việc, Paseo chạy ở máy (chưa có code)
+docs/slp/itsaplan-bridge.md      Thiết kế cầu nối Itsaplan ↔ SLP: cloud giao việc, Paseo chạy ở máy
 docs/slp/itsaplan-notes.md       Ghi chép nghiên cứu Itsaplan/MCP/Paseo, quyết định đã chốt, trạng thái, việc tiếp theo
-AGENTS.md                     Hướng dẫn chung cho mọi AI agent
-CLAUDE.md                     Hướng dẫn tương thích cho Claude Code
-.claude/settings.json         Cấu hình mẫu tùy chọn cho Claude Code (autoCompactWindow 400k, worktree từ HEAD)
-.gitattributes                Giữ chuẩn LF cho slp.sh, .md, .json khi phát triển đa hệ điều hành
+docs/slp/cai-vao-hub.md          Prompt cho agent tự cài toolkit vào một hub đã có (Supervision…)
+docs/slp/theo-doi-luong.md       Thiết kế dự kiến công cụ theo dõi toàn luồng (chưa triển khai)
+AGENTS.md                        Hướng dẫn chung cho mọi AI agent
+CLAUDE.md                        Hướng dẫn tương thích cho Claude Code
+.claude/settings.json            Cấu hình mẫu tùy chọn cho Claude Code (autoCompactWindow 400k, worktree từ HEAD)
+.gitattributes                   Giữ chuẩn LF cho slp.sh, .md, .json khi phát triển đa hệ điều hành
 ```
