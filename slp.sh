@@ -43,6 +43,7 @@ Cách dùng:
   ./slp.sh watch [<tên>] [--nudge] [--grace <phút>]   Watchdog không tốn token: agent đã xong (có report) mà Lead chưa nhặt;
                                                  --nudge thì paseo send nhắc Lead + Supervisor (cần python3)
   ./slp.sh watch --install [--every <phút>] | --uninstall   Đặt/gỡ cron chạy `watch --nudge` định kỳ (crontab của user)
+  ./slp.sh hub [register [--name <tên-hub>]]     Danh tính hub (hub.json): máy, đường dẫn, bản toolkit, session đã cài
 
 Tùy chọn cho run:
   --role <peer|lead|supervisor>    Vai trò (mặc định: peer)
@@ -521,6 +522,19 @@ agents_notify_targets() {
   printf '%s' "$out"
 }
 
+# Danh tính hub (<SLP_HOME>/hub.json) + nhật ký dòng dõi session (projects/<tên>/sessions.jsonl): session nào tạo/đăng ký agent nào, ở hub/máy nào.
+json_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\r\n'; }
+host_name() { hostname 2>/dev/null || uname -n; }
+hub_field() { [ -f "$DATA/hub.json" ] && slp_json json_fields "$1" < "$DATA/hub.json" 2>/dev/null || true; }
+session_event() {
+  local proj="$1" dir="$DATA/projects/$1" out kv
+  shift
+  [ -d "$dir" ] || return 0
+  out="{\"ts\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"hubId\":\"$(json_esc "$(hub_field hubId)")\",\"host\":\"$(json_esc "$(host_name)")\",\"project\":\"$(json_esc "$proj")\",\"by\":\"$(json_esc "${PASEO_AGENT_ID:-}")\""
+  for kv in "$@"; do out="$out,\"${kv%%=*}\":\"$(json_esc "${kv#*=}")\""; done
+  printf '%s}\n' "$out" >> "$dir/sessions.jsonl"
+}
+
 agents_has_id() {
   agents_rows "$1" | SLP_T="$2" awk -F"$US" '$7 == ENVIRON["SLP_T"] { f = 1 } END { exit !f }'
 }
@@ -751,6 +765,46 @@ EOF
     [ -z "$proj" ] || echo "Sổ session (kể cả đã archive, để đọc tiếp / mở lại): ./slp.sh session $proj"
     ;;
 
+  hub)
+    action="${1:-}"; hub_name=""
+    [ $# -gt 0 ] && shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name) hub_name="${2:-}"; shift 2 ;;
+        *) die "Tham số thừa: $1. Dùng: ./slp.sh hub [register [--name <tên-hub>]]" ;;
+      esac
+    done
+    hf="$DATA/hub.json"
+    case "$action" in
+      register)
+        IFS='|' read -r o_id o_name o_at o_by o_byp <<EOF
+$(if [ -f "$hf" ]; then slp_json json_fields hubId name installedAt installedByAgent installedByProvider < "$hf"; else printf '||||'; fi)
+EOF
+        PASEO="$(resolve_paseo 2>/dev/null)" || PASEO=""
+        IFS='|' read -r c_p c_m c_t c_id <<EOF
+$(caller_spec)
+EOF
+        now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        if [ -z "$o_id" ]; then
+          o_id="$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null || node -e 'console.log(require("crypto").randomUUID())')"
+          o_id="$(printf '%s' "$o_id" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n')"
+        fi
+        [ -n "$hub_name" ] || hub_name="${o_name:-$(basename "$DATA" | tr '[:upper:]' '[:lower:]')}"
+        case "$(uname -s)" in Darwin) os=macos ;; Linux) os=linux ;; MINGW*|MSYS*|CYGWIN*) os=windows ;; *) os="$(uname -s)" ;; esac
+        projs_json="$(slp_json reg_ls "$REGISTRY" | grep -v '^EMPTY$' | cut -d'|' -f1 | while read -r p; do printf '"%s",' "$(json_esc "$p")"; done)"
+        by_p="$o_byp"; [ -n "$by_p" ] || { [ -n "$c_p" ] && by_p="$c_p${c_m:+/$c_m}"; }
+        printf '{\n  "hubId": "%s",\n  "name": "%s",\n  "host": "%s",\n  "os": "%s",\n  "path": "%s",\n  "toolkitPath": "%s",\n  "toolkitRemote": "%s",\n  "toolkitCommit": "%s",\n  "installedAt": "%s",\n  "installedByAgent": "%s",\n  "installedByProvider": "%s",\n  "updatedAt": "%s",\n  "updatedByAgent": "%s",\n  "projects": [%s]\n}\n' \
+          "$(json_esc "$o_id")" "$(json_esc "$hub_name")" "$(json_esc "$(host_name)")" "$os" "$(json_esc "$DATA")" "$(json_esc "$HUB")" \
+          "$(json_esc "$(git -C "$HUB" remote get-url origin 2>/dev/null || true)")" "$(json_esc "$(git -C "$HUB" rev-parse --short HEAD 2>/dev/null || true)")" \
+          "${o_at:-$now}" "$(json_esc "${o_by:-${PASEO_AGENT_ID:-}}")" "$(json_esc "$by_p")" "$now" "$(json_esc "${PASEO_AGENT_ID:-}")" "${projs_json%,}" > "$hf"
+        echo "Đã ghi danh tính hub '$hub_name' ($o_id) -> $hf"
+        ;;
+      "") ;;
+      *) die "Dùng: ./slp.sh hub [register [--name <tên-hub>]]" ;;
+    esac
+    if [ -f "$hf" ]; then cat "$hf"; else echo "Hub chưa có hub.json. Ghi bằng: ./slp.sh hub register [--name <tên-hub>]"; fi
+    ;;
+
   watch)
     # Watchdog không tốn token: agent đã xong lượt (idle/closed) và có report mới hơn lần hoạt động cuối của agent cha (Lead)
     # => Lead chưa nhặt kết quả. --nudge thì paseo send nhắc Lead + Supervisor đang hoạt động (agents.md), mỗi report tối đa 3 lần, cách nhau >= 60 phút.
@@ -925,6 +979,7 @@ EOF
           agents_row "$(date '+%Y-%m-%d %H:%M')" "$r_name" "$r_role" "$prov" "$model" "$id" "$s_task" "${s_status:-đang làm}" >> "$agents_file"
           verb="Đã đăng ký"
         fi
+        session_event "$proj" "event=registered" "agentId=$id" "name=$r_name" "role=$r_role" "provider=${prov:-${r_p:-}}" "model=${model:-${r_m:-}}" "task=${s_task:-${r_task:-}}" "status=${s_status:-đang làm}"
         echo "$verb session '$r_name' ($r_role, $id) cho '$proj' -> $agents_file"
         ;;
 
@@ -942,6 +997,7 @@ EOF
 $(printf '%s\n' "$hits" | tail -n 1)
 EOF
         agents_replace_line "$agents_file" "$ln" "$(agents_row "$r_time" "$r_name" "$r_role" "$r_p" "$r_m" "$r_id" "$r_task" "$s_status")"
+        session_event "$proj" "event=status" "agentId=$r_id" "name=$r_name" "role=$r_role" "status=$s_status"
         echo "Đã đặt trạng thái '$s_status' cho session '$r_name' ($r_id)."
         ;;
 
@@ -1114,7 +1170,7 @@ EOF
     if [ -n "$who" ]; then
       only_cmd=""
       [ "$role" = "peer" ] && only_cmd=" This notification is the only paseo command you may run."
-      prompt="$prompt When finished, write your report to $report_file, then BEFORE ending your turn notify each of [$who] (mandatory wake-up; do not rely on the conductor's background paseo wait): paseo send <id> --no-wait \"<Loai> - <one-line status> - report: $report_file\" (Paseo CLI: $PASEO).$only_cmd If it fails, say so in the report and end your turn."
+      prompt="$prompt When finished, write your report to $report_file, then BEFORE ending your turn notify each of [$who] (mandatory wake-up; do not rely on the conductor's background paseo wait): paseo send <id> --no-wait 'LOAI - one-line status - report: $report_file' (LOAI = RESULT/CHALLENGE/DECISION_REQUEST/BLOCKED; Paseo CLI: $PASEO).$only_cmd If it fails, say so in the report and end your turn."
     else
       prompt="$prompt When finished, write your report to $report_file and end your turn; the conductor is notified automatically."
     fi
@@ -1125,6 +1181,8 @@ EOF
       ws_id="$(printf '%s' "$ws_raw" | slp_json ws_find "$run_dir")"
     fi
 
+    # paseo.cmd trên Windows (Git Bash) đi qua cmd.exe: dấu " trong prompt làm lệch trích dẫn.
+    prompt="${prompt//\"/\'}"
     args=(run --no-wait --json --title "SLP $proj $role $name" --label "slp=$role" --label "slp-project=$proj" --label "slp-name=$name" --label "slp-task=$eff_task_id" --label "slp-origin=$origin" --label "slp-report=$report_file" --provider "$eff_p" --cwd "$run_dir")
     # Hook plugin Paseo không thấy label, chỉ thấy env lúc tạo agent: bridge/paseo-plugin chép các biến này vào metadata.
     args+=(--env "SLP_PROJECT=$proj" --env "SLP_ROLE=$role" --env "SLP_NAME=$name" --env "SLP_TASK=$eff_task_id" --env "SLP_ORIGIN=$origin" --env "SLP_REPORT=$report_file" --env "SLP_HOME=$DATA")
@@ -1174,10 +1232,13 @@ EOF
     # Session gọi `slp run` từ bên trong Paseo (thường là Lead/nhạc trưởng) được ghi sổ một lần để sau này đọc tiếp / mở lại.
     caller="${PASEO_AGENT_ID:-}"
     if [ -n "$caller" ] && [ "$caller" != "$agent_id" ] && ! agents_has_id "$state/agents.md" "$caller"; then
-      agents_row "$(date '+%Y-%m-%d %H:%M')" "lead-$(date +%m%d-%H%M%S)" "lead" "" "" "$caller" "conductor (tự ghi khi slp run)" "đang làm" >> "$state/agents.md"
+      caller_name="lead-$(date +%m%d-%H%M%S)"
+      agents_row "$(date '+%Y-%m-%d %H:%M')" "$caller_name" "lead" "" "" "$caller" "conductor (tự ghi khi slp run)" "đang làm" >> "$state/agents.md"
+      session_event "$proj" "event=registered" "agentId=$caller" "name=$caller_name" "role=lead" "task=conductor (tự ghi khi slp run)" "status=đang làm"
       [ "$json_out" -eq 1 ] || echo "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$proj'. Sửa bằng: ./slp.sh session $proj add $caller --role <vai-trò> --name <tên>"
     fi
     agents_row "$(date '+%Y-%m-%d %H:%M')" "$name" "$role" "$eff_p" "$eff_m" "$agent_id" "$task_rel" "đang làm" >> "$state/agents.md"
+    session_event "$proj" "event=created" "agentId=$agent_id" "parentId=${PASEO_AGENT_ID:-}" "name=$name" "role=$role" "provider=$eff_p" "model=$eff_m" "thinking=$eff_think" "task=$task_rel" "report=$report_file" "cwd=$run_dir"
     if [ "$json_out" -eq 1 ]; then
       if [ -z "$ws_id" ]; then
         ws_id="$(printf '%s' "$("$PASEO" workspace ls --json 2>&1 || true)" | slp_json ws_find "$run_dir")"

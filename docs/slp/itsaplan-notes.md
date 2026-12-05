@@ -13,6 +13,8 @@ Cập nhật 2026-12-03. Đi kèm thiết kế [`itsaplan-bridge.md`](itsaplan-b
 
 ## 2. Itsaplan: những gì đã kiểm
 
+**Instance đang dùng (2026-12-05):** `https://plan-api.anionzo.io.vn` — chính là repo `anionzo/itsaplan` build và đẩy lên host. MCP: `https://plan-api.anionzo.io.vn/mcp?tools=catalog` (POST không key trả `401` = đang chạy). Key để trong biến môi trường `ITSAPLAN_API_KEY`, không ghi vào repo. Chưa truy cập được thì chạy local từ repo đó (`http://localhost:3100/mcp?tools=catalog`). Kế hoạch bổ sung sổ đăng ký hub/session cho Itsaplan: [`itsaplan-slp-registry-plan.md`](itsaplan-slp-registry-plan.md).
+
 Repo: `anionzo/itsaplan` (fork của `croffasia/itsaplan`). Bun + Turborepo, API Elysia, web Next.js, Drizzle + PostgreSQL. Fork có thêm agent workflows M1–M4 (`apps/api/src/pro/workflows/`), import Asana/Jira, SSO, portal, audit log, tiếng Việt.
 
 ### MCP

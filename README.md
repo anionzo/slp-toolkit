@@ -115,6 +115,7 @@ Không cần gõ lại `-Provider` / `-Model` ở mỗi lần chạy. Bạn đ�
 .\slp.ps1 session my-app set peer-0412-101500 -Status archived                    # cập nhật trạng thái
 .\slp.ps1 watch                                                                   # watchdog: agent đã xong mà Lead chưa nhặt (không tốn token)
 .\slp.ps1 watch -Install -Every 15                                                # đặt lịch Task Scheduler chạy watch -Nudge mỗi 15 phút
+.\slp.ps1 hub register -Name supervision                                          # ghi hub.json: máy, đường dẫn, bản toolkit, session đã cài
 ```
 ```bash
 # macOS / Linux

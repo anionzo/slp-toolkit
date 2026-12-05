@@ -24,6 +24,7 @@ Bạn đang ở thư mục gốc của một hub SLP (kho điều phối: projec
 4. Wrapper: chép `toolkit/slp/templates/hub/slp.ps1` và `toolkit/slp/templates/hub/slp.sh` ra gốc hub (thay bản cũ; bản cũ giữ trong slp-legacy/). Trên Linux/macOS: chmod +x slp.sh.
 5. Cấu hình: KHÔNG tạo config.json chọn provider. Chạy `slp config` và xác nhận Source = caller:<id của bạn> khi gọi từ trong Paseo. Chỉ `slp use ...` nếu người dùng yêu cầu.
 6. `.gitignore` của hub thêm: `cloud/`, `events-*.jsonl`, `watch.log`, `watch-state.json`, `slp-legacy/*.patch` (nếu người dùng không muốn commit patch).
+6b. Danh tính hub: `slp hub register -Name <tên-ngắn-của-hub>` (Linux/macOS: --name) để ghi hub.json (máy, đường dẫn, bản toolkit, session của bạn đã cài). Chạy lại sau mỗi lần cập nhật toolkit. Không xóa projects/*/sessions.jsonl: đó là nhật ký "session nào tạo agent nào".
 7. Đăng ký Supervisor: với mỗi project hub đang giám sát (hỏi người dùng nếu không rõ), `slp session <tên> add -Role supervisor -Name <tên-ngắn>` (Linux/macOS: --role/--name). Từ đây mọi Peer do `slp run` tạo sẽ tự `paseo send` báo xong cho Lead (session gọi) và Supervisor này.
 8. MCP Itsaplan (tùy chọn): thử `POST <MCP_URL>` với body JSON-RPC `initialize` không kèm key.
    - 401/403 = server đang chạy, cần key: hỏi người dùng key, lưu vào biến môi trường `ITSAPLAN_API_KEY` (không ghi key vào file trong repo), cấu hình MCP cho đúng client của bạn với URL `<MCP_URL>?tools=catalog` và header `Authorization: Bearer ${ITSAPLAN_API_KEY}`; thử `list_projects`.

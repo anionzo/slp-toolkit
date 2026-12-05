@@ -128,6 +128,8 @@ Handoff **không** phải nghi thức cho mọi Peer xong việc — báo cáo 6
 - Đổi trạng thái: `slp session <tên> set <agent-id|tên|tiền-tố-id> -Status idle|archived|handed-off|...`.
 - Xem: `slp session <tên>` (lọc bằng `-Role`, `-Status`). Mở lại: `paseo send <id> --prompt-file <file> --no-wait` rồi `paseo wait <id>`, hoặc `paseo attach <id>`.
 - macOS/Linux: `./slp.sh session ...` với `--role`, `--name`, `--provider`, `--model`, `--task-id`, `--status`.
+- **Dòng dõi máy đọc được:** mỗi `run` / `session add` / `session set` ghi thêm một dòng JSON vào `projects/<tên>/sessions.jsonl` (`event` = `created`/`registered`/`status`, `agentId`, `parentId` = session đã gọi `slp run`, `by`, role, provider/model, task, report, `hubId`, `host`). Đủ để dựng lại "session nào tạo agent nào" kể cả khi Paseo đã xóa agent.
+- **Danh tính hub:** `slp hub register [-Name <tên>]` ghi `<SLP_HOME>/hub.json` (hubId, máy, OS, đường dẫn, toolkit remote/commit, ai cài, lúc nào, danh sách project); `slp hub` xem lại. Chạy ngay sau khi cài toolkit vào một hub và mỗi lần cập nhật toolkit. Gom về một nơi trung tâm: kế hoạch cho Itsaplan ở [`itsaplan-slp-registry-plan.md`](itsaplan-slp-registry-plan.md).
 
 ## 5d. Watchdog không tốn token (`slp watch`)
 

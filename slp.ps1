@@ -23,6 +23,7 @@
     .\slp.ps1 session <tên> set <agent-id|tên> -Status <đang làm|idle|archived|handed-off|...>
     .\slp.ps1 watch [<tên>] [-Nudge] [-Grace <phút>]       # watchdog không tốn token: tìm agent đã xong (có report) mà Lead chưa nhặt; -Nudge thì paseo send nhắc Lead + Supervisor
     .\slp.ps1 watch -Install [-Every <phút>] | -Uninstall  # đặt/gỡ lịch chạy `watch -Nudge` định kỳ (Windows Task Scheduler)
+    .\slp.ps1 hub [register [-Name <tên-hub>]]              # danh tính hub (hub.json): máy, đường dẫn, bản toolkit, session đã cài
 
   Tùy chọn cho run:
     -Role peer|supervisor|lead                              (mặc định peer)
@@ -36,7 +37,7 @@
     -Worktree [-Base <nhánh>]                               (chỉ khi người dùng yêu cầu: 1 worktree dùng chung do Paseo quản lý)
 #>
 param(
-  [Parameter(Position = 0)][ValidateSet('ls', 'add', 'rm', 'providers', 'models', 'use', 'config', 'inbox', 'run', 'status', 'session', 'watch', 'help')][string]$Cmd = 'help',
+  [Parameter(Position = 0)][ValidateSet('ls', 'add', 'rm', 'providers', 'models', 'use', 'config', 'inbox', 'run', 'status', 'session', 'watch', 'hub', 'help')][string]$Cmd = 'help',
   [Parameter(Position = 1)][string]$Arg1,
   [Parameter(Position = 2)][string]$Arg2,
   [Parameter(Position = 3)][string]$Arg3,
@@ -435,6 +436,20 @@ function Get-NotifyTargets([string]$file, [string]$callerId) {
   return ,$targets
 }
 
+# Danh tính hub (<SLP_HOME>/hub.json) và nhật ký dòng dõi session theo project (projects/<tên>/sessions.jsonl):
+# ai (session nào) tạo/đăng ký agent nào, ở hub/máy nào. Máy đọc được, để sau này móc lại hoặc đẩy lên cloud.
+$HubFile = Join-Path $Data 'hub.json'
+function Get-HostName { if ($env:COMPUTERNAME) { return $env:COMPUTERNAME }; return [Environment]::MachineName }
+function Read-HubInfo { if (Test-Path $HubFile) { try { return (Get-Content $HubFile -Raw -Encoding utf8 | ConvertFrom-Json) } catch { } }; return $null }
+function Add-SessionEvent([string]$projName, $fields) {
+  $hubInfo = Read-HubInfo
+  $ev = [ordered]@{ ts = [DateTime]::UtcNow.ToString('o'); hubId = $(if ($hubInfo) { [string]$hubInfo.hubId } else { '' }); host = (Get-HostName); project = $projName; by = [string]$env:PASEO_AGENT_ID }
+  foreach ($k in $fields.Keys) { $ev[$k] = [string]$fields[$k] }
+  $dir = Join-Path $Data "projects\$projName"
+  if (-not (Test-Path $dir)) { return }
+  [IO.File]::AppendAllText((Join-Path $dir 'sessions.jsonl'), ($ev | ConvertTo-Json -Compress) + "`n", $Utf8NoBom)
+}
+
 function New-AgentRow([string]$id, [string]$roleName, [string]$agentName, [string]$prov, [string]$mdl, [string]$task, [string]$st) {
   return [pscustomobject]@{ Line = $null; Time = (Get-Date -Format 'yyyy-MM-dd HH:mm'); Name = $agentName; Role = $roleName; Provider = $prov; Model = $mdl; Id = $id; Task = $task; Status = $st }
 }
@@ -640,6 +655,7 @@ switch ($Cmd) {
         $verb = 'Đã đăng ký'
       }
       Save-AgentRow $agentsFile $row
+      Add-SessionEvent $projName ([ordered]@{ event = 'registered'; agentId = $id; name = $row.Name; role = $row.Role; provider = $row.Provider; model = $row.Model; task = $row.Task; status = $row.Status })
       Write-Host "$verb session '$($row.Name)' ($($row.Role), $id) cho '$projName' -> $agentsFile"
       break
     }
@@ -652,6 +668,7 @@ switch ($Cmd) {
       if ($hits.Count -eq 0) { throw "Không thấy session '$target' trong $agentsFile (xem: .\slp.ps1 session $projName)" }
       $row = $hits[-1]; $row.Status = $Status
       Save-AgentRow $agentsFile $row
+      Add-SessionEvent $projName ([ordered]@{ event = 'status'; agentId = $row.Id; name = $row.Name; role = $row.Role; status = $Status })
       Write-Host "Đã đặt trạng thái '$Status' cho session '$($row.Name)' ($($row.Id))."
       break
     }
@@ -662,6 +679,40 @@ switch ($Cmd) {
     if ($rows.Count -eq 0) { Write-Host "Chưa có session nào khớp trong $agentsFile. Đăng ký session hiện tại: .\slp.ps1 session $projName add -Role lead"; break }
     Write-Host ($rows | Select-Object Time, Name, Role, Provider, Model, Id, Task, Status | Format-Table -AutoSize | Out-String -Width 4096).Trim()
     Write-Host "Đọc tiếp: báo cáo inbox\<Tên>-report.md, handoff inbox\handoff-*.md. Mở lại: paseo send <id> --prompt-file <file> --no-wait rồi paseo wait <id> (hoặc paseo attach <id>)."
+    break
+  }
+
+  'hub' {
+    if ($Arg1 -and $Arg1 -ne 'register') { throw "Dùng: .\slp.ps1 hub [register [-Name <tên-hub>]]" }
+    $info = Read-HubInfo
+    if ($Arg1 -eq 'register') {
+      $caller = $null
+      try { $Paseo = Resolve-PaseoPath; $caller = Get-CallerAgentSpec } catch { }
+      $git = { param($a) try { $o = & git -C $Hub @a 2>$null; if ($LASTEXITCODE -eq 0) { ($o | Select-Object -First 1) } else { '' } } catch { '' } }
+      $now = [DateTime]::UtcNow.ToString('o')
+      $os = if ($IsWin) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linux' }
+      $obj = [ordered]@{
+        hubId               = $(if ($info -and $info.hubId) { [string]$info.hubId } else { [guid]::NewGuid().ToString() })
+        name                = $(if ($Name) { $Name } elseif ($info -and $info.name) { [string]$info.name } else { (Split-Path $Data -Leaf).ToLowerInvariant() })
+        host                = (Get-HostName)
+        os                  = $os
+        path                = $Data
+        toolkitPath         = $Hub
+        toolkitRemote       = [string](& $git @('remote', 'get-url', 'origin'))
+        toolkitCommit       = [string](& $git @('rev-parse', '--short', 'HEAD'))
+        installedAt         = $(if ($info -and $info.installedAt) { [string]$info.installedAt } else { $now })
+        installedByAgent    = $(if ($info -and $info.installedByAgent) { [string]$info.installedByAgent } else { [string]$env:PASEO_AGENT_ID })
+        installedByProvider = $(if ($info -and $info.installedByProvider) { [string]$info.installedByProvider } elseif ($caller) { "$($caller.Provider)/$($caller.Model)" } else { '' })
+        updatedAt           = $now
+        updatedByAgent      = [string]$env:PASEO_AGENT_ID
+        projects            = @((Read-Registry).Keys)
+      }
+      Write-JsonFile $HubFile $obj
+      Write-Host "Đã ghi danh tính hub '$($obj.name)' ($($obj.hubId)) -> $HubFile"
+      $info = Read-HubInfo
+    }
+    if (-not $info) { Write-Host "Hub chưa có hub.json. Ghi bằng: .\slp.ps1 hub register [-Name <tên-hub>]"; break }
+    Write-Host ($info | Format-List | Out-String -Width 300).Trim()
     break
   }
 
@@ -842,12 +893,14 @@ switch ($Cmd) {
     $notify = Get-NotifyTargets (Join-Path $state 'agents.md') $env:PASEO_AGENT_ID
     if ($notify.Count -gt 0) {
       $who = ($notify | ForEach-Object { "$($_.Role) $($_.Id)" }) -join ', '
-      $prompt += " When finished, write your report to $reportFile, then BEFORE ending your turn notify each of [$who] (mandatory wake-up; do not rely on the conductor's background paseo wait): paseo send <id> --no-wait `"<Loai> - <one-line status> - report: $reportFile`" (Paseo CLI: $Paseo).$(if ($Role -eq 'peer') { ' This notification is the only paseo command you may run.' }) If it fails, say so in the report and end your turn."
+      $prompt += " When finished, write your report to $reportFile, then BEFORE ending your turn notify each of [$who] (mandatory wake-up; do not rely on the conductor's background paseo wait): paseo send <id> --no-wait 'LOAI - one-line status - report: $reportFile' (LOAI = RESULT/CHALLENGE/DECISION_REQUEST/BLOCKED; Paseo CLI: $Paseo).$(if ($Role -eq 'peer') { ' This notification is the only paseo command you may run.' }) If it fails, say so in the report and end your turn."
     }
     else {
       $prompt += " When finished, write your report to $reportFile and end your turn; the conductor is notified automatically."
     }
 
+    # paseo.cmd đi qua cmd.exe: dấu " trong prompt làm lệch trích dẫn và biến < > thành chuyển hướng (run lỗi "cannot find the file").
+    $prompt = $prompt.Replace('"', "'")
     $cliArgs = @('run', '--no-wait', '--json', '--title', "SLP $projName $Role $Name",
       '--label', "slp=$Role", '--label', "slp-project=$projName", '--label', "slp-name=$Name",
       '--label', "slp-task=$effTaskId", '--label', "slp-origin=$Origin", '--label', "slp-report=$reportFile",
@@ -894,10 +947,13 @@ switch ($Cmd) {
     # Session gọi `slp run` từ bên trong Paseo (thường là Lead/nhạc trưởng) được ghi sổ một lần để sau này đọc tiếp / mở lại.
     $caller = $env:PASEO_AGENT_ID
     if ($caller -and $caller -ne $id -and -not (@(Read-AgentRows $agentsFile) | Where-Object { $_.Id -eq $caller })) {
-      Save-AgentRow $agentsFile (New-AgentRow $caller 'lead' ('lead-' + (Get-Date -Format 'MMdd-HHmmss')) '' '' 'conductor (tự ghi khi slp run)' 'đang làm')
+      $callerRow = New-AgentRow $caller 'lead' ('lead-' + (Get-Date -Format 'MMdd-HHmmss')) '' '' 'conductor (tự ghi khi slp run)' 'đang làm'
+      Save-AgentRow $agentsFile $callerRow
+      Add-SessionEvent $projName ([ordered]@{ event = 'registered'; agentId = $caller; name = $callerRow.Name; role = 'lead'; task = $callerRow.Task; status = $callerRow.Status })
       if (-not $Json) { Write-Host "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$projName'. Sửa bằng: .\slp.ps1 session $projName add $caller -Role <vai-trò> -Name <tên>" }
     }
     Save-AgentRow $agentsFile (New-AgentRow $id $Role $Name $effProvider $effModel $taskRel 'đang làm')
+    Add-SessionEvent $projName ([ordered]@{ event = 'created'; agentId = $id; parentId = [string]$env:PASEO_AGENT_ID; name = $Name; role = $Role; provider = $effProvider; model = $effModel; thinking = $effThinking; task = $taskRel; report = $reportFile; cwd = $runDir })
     if ($Json) {
       $runInfo['agentId'] = $id; $runInfo['cwd'] = $created.cwd
       if (-not $runInfo['workspaceId']) { $runInfo['workspaceId'] = Find-Workspace $runDir }
