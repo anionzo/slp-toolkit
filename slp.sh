@@ -922,6 +922,14 @@ PY
       esac
     done
     printf '%s\n' "$out" | sed -n 's/^SEND|[^|]*|//p' | sort -u | while read -r f; do rm -f "$f"; done
+    # Hub có <SLP_HOME>/cloud.json thì cùng lịch đẩy hub.json + sessions.jsonl lên sổ đăng ký SLP của Itsaplan.
+    if [ "$nudge" -eq 1 ] && [ -f "$DATA/cloud.json" ] && [ -f "$HUB/bridge/itsaplan/slp-cloud.mjs" ]; then
+      if command -v node >/dev/null 2>&1; then
+        SLP_HOME="$DATA" node "$HUB/bridge/itsaplan/slp-cloud.mjs" sync --once 2>&1 | sed 's/^/  /' || true
+      else
+        echo "  slp-cloud sync bỏ qua: không có node trong PATH"
+      fi
+    fi
     ;;
 
   session)

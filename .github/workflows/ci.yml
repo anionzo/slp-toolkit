@@ -19,7 +19,10 @@ jobs:
             bridge/paseo-plugin/package-lock.json
 
       - name: Check Bash syntax
-        run: bash -n slp.sh
+        run: bash -n slp.sh && bash -n slp/templates/hub/slp.sh
+
+      - name: Test slp-cloud sync client
+        run: node --test bridge/itsaplan/test/slp-cloud.test.mjs
 
       - name: Validate D1 schema, migration, and correlation constraints
         run: |

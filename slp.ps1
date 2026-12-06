@@ -443,7 +443,7 @@ function Get-HostName { if ($env:COMPUTERNAME) { return $env:COMPUTERNAME }; ret
 function Read-HubInfo { if (Test-Path $HubFile) { try { return (Get-Content $HubFile -Raw -Encoding utf8 | ConvertFrom-Json) } catch { } }; return $null }
 function Add-SessionEvent([string]$projName, $fields) {
   $hubInfo = Read-HubInfo
-  $ev = [ordered]@{ ts = [DateTime]::UtcNow.ToString('o'); hubId = $(if ($hubInfo) { [string]$hubInfo.hubId } else { '' }); host = (Get-HostName); project = $projName; by = [string]$env:PASEO_AGENT_ID }
+  $ev = [ordered]@{ ts = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'"); hubId = $(if ($hubInfo) { [string]$hubInfo.hubId } else { '' }); host = (Get-HostName); project = $projName; by = [string]$env:PASEO_AGENT_ID }
   foreach ($k in $fields.Keys) { $ev[$k] = [string]$fields[$k] }
   $dir = Join-Path $Data "projects\$projName"
   if (-not (Test-Path $dir)) { return }
@@ -689,7 +689,7 @@ switch ($Cmd) {
       $caller = $null
       try { $Paseo = Resolve-PaseoPath; $caller = Get-CallerAgentSpec } catch { }
       $git = { param($a) try { $o = & git -C $Hub @a 2>$null; if ($LASTEXITCODE -eq 0) { ($o | Select-Object -First 1) } else { '' } } catch { '' } }
-      $now = [DateTime]::UtcNow.ToString('o')
+      $now = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
       $os = if ($IsWin) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linux' }
       $obj = [ordered]@{
         hubId               = $(if ($info -and $info.hubId) { [string]$info.hubId } else { [guid]::NewGuid().ToString() })
@@ -789,6 +789,15 @@ switch ($Cmd) {
     }
     if ($Nudge) { Write-JsonFile $statePath $wstate }
     Write-Host ("[{0}] watch: {1} agent chờ Lead, đã nhắc {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $found, $sent)
+    # Hub có <SLP_HOME>/cloud.json thì cùng lịch đẩy hub.json + sessions.jsonl lên sổ đăng ký SLP của Itsaplan.
+    $syncScript = Join-Path $Hub 'bridge\itsaplan\slp-cloud.mjs'
+    if ($Nudge -and (Test-Path (Join-Path $Data 'cloud.json')) -and (Test-Path $syncScript)) {
+      if (Get-Command node -ErrorAction SilentlyContinue) {
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $env:SLP_HOME = $Data; & node $syncScript sync --once 2>&1 | ForEach-Object { Write-Host "  $_" } } finally { $ErrorActionPreference = $prevEap }
+      }
+      else { Write-Host '  slp-cloud sync bỏ qua: không có node trong PATH' }
+    }
     break
   }
 
