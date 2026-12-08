@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// slp-cloud: pushes the hub identity (hub.json) and the session lineage (projects/*/sessions.jsonl)
-// of one SLP hub to the Itsaplan SLP registry (REST /teams/:teamId/slp/...). Node >= 20, no deps.
+// slp-cloud: pushes the hub identity (hub.json), session lineage (projects/*/sessions.jsonl)
+// and Paseo turn outbox files of one SLP hub to the Itsaplan SLP registry (REST /teams/:teamId/slp/...). Node >= 20, no deps.
 //
 //   SLP_HOME=/path/to/hub ITSAPLAN_URL=https://host ITSAPLAN_API_KEY=... \
 //     node bridge/itsaplan/slp-cloud.mjs sync --once [--team 4] [--json]
@@ -21,12 +21,14 @@ const CLOUD_DIR = path.join(HOME, "cloud");
 const CURSOR_FILE = path.join(CLOUD_DIR, "sync-cursor.json");
 const STATUS_FILE = path.join(CLOUD_DIR, "sync-status.json");
 const DEAD_FILE = path.join(CLOUD_DIR, "dead-letter.jsonl");
+const OUTBOX_DIR = path.join(CLOUD_DIR, "outbox");
 const MAX_EVENTS = 200;
 const MAX_BATCH_BYTES = 1024 * 1024 - 4096;
 const MAX_LINE_BYTES = 16 * 1024;
 const EVENT_KINDS = new Set(["created", "registered", "status"]);
+const REPORT_KINDS = new Set(["RESULT", "CHALLENGE", "DECISION_REQUEST", "BLOCKED"]);
 const EVENT_FIELDS = ["ts", "hubId", "host", "project", "by", "event", "agentId", "parentId", "name", "role", "provider",
-  "model", "thinking", "task", "report", "cwd", "status", "workspaceId", "issueKey"];
+  "model", "thinking", "task", "report", "cwd", "status", "workspaceId", "issueKey", "activity", "reportKind"];
 const LONG_FIELDS = new Set(["task", "report", "cwd", "status"]);
 const HUB_FIELDS = ["hubId", "name", "host", "os", "path", "toolkitRemote", "toolkitCommit", "installedByAgent",
   "installedByProvider", "updatedByAgent", "installedAt", "updatedAt", "projects", "paseoServerId", "paseoAppBaseUrl"];
@@ -91,6 +93,8 @@ export function prepareEvent(line, hubId, sendPaths, multiProjectSupervisors = n
     if (typeof v !== "string") return { reason: `field ${k} is not a string` };
     if ((k === "cwd") && !sendPaths) continue;
     if (v.length > (LONG_FIELDS.has(k) ? 4000 : 2000)) return { reason: `field ${k} too long` };
+    if (k === "activity" && /[\r\n]/.test(v)) return { reason: "field activity is not one line" };
+    if (k === "reportKind" && !REPORT_KINDS.has(v)) return { reason: `invalid reportKind ${v}` };
     ev[k] = k === "ts" ? toMs(v) : v;
   }
   if (!ev.ts || !ev.event || !ev.agentId) return { reason: "missing ts, event or agentId" };
@@ -135,9 +139,69 @@ function multiProjectSupervisors(files) {
   return new Set([...projectsByAgent].filter(([, projects]) => projects.size > 1).map(([agentId]) => agentId));
 }
 
-function deadLetter(entry) {
+function redactText(value, secret = "") {
+  let text = String(value ?? "");
+  if (secret) {
+    for (const needle of new Set([secret, JSON.stringify(secret).slice(1, -1)])) {
+      if (needle) text = text.split(needle).join("[redacted]");
+    }
+  }
+  return text;
+}
+
+function oneLine(value, secret = "") {
+  return redactText(value, secret).replace(/[\r\n]/g, " ").trim().slice(0, 2000);
+}
+
+function outboxTsIso(value) {
+  let ms = null;
+  if (typeof value === "number" && Number.isFinite(value)) ms = value >= 1e12 ? value : value * 1000;
+  else if (typeof value === "string" && value.trim()) {
+    const text = value.trim();
+    if (/^\d+(\.\d+)?$/.test(text)) {
+      const n = Number(text);
+      ms = n >= 1e12 ? n : n * 1000;
+    } else ms = Date.parse(text);
+  }
+  if (!Number.isFinite(ms)) return null;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function outboxActivity(raw, secret = "") {
+  const error = oneLine(raw?.error, secret);
+  const outcome = oneLine(raw?.outcome, secret).toLowerCase();
+  let activity;
+  if (outcome === "completed") activity = "turn completed";
+  else if (outcome === "failed") activity = error ? `turn failed: ${error}` : "turn failed";
+  else if (outcome === "canceled") activity = error ? `turn canceled: ${error}` : "turn canceled";
+  else activity = outcome ? `turn ${outcome}` : "turn ended";
+  return activity.slice(0, 2000);
+}
+
+const nonEmpty = (v) => (typeof v === "string" && v.trim() ? v : "");
+
+function buildOutboxEvent(raw, hub, sendPaths, secret = "") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { reason: "not an object" };
+  const agentId = nonEmpty(raw.agent_id) || nonEmpty(raw.agentId);
+  const ts = outboxTsIso(raw.ts);
+  if (!agentId) return { reason: "missing agent_id" };
+  if (!ts) return { reason: "missing or invalid ts" };
+  const ev = { ts, event: "status", agentId, activity: outboxActivity(raw, secret) };
+  if (nonEmpty(hub.hubId)) ev.hubId = hub.hubId;
+  if (nonEmpty(hub.host)) ev.host = hub.host;
+  if (nonEmpty(raw.project)) ev.project = raw.project;
+  if (nonEmpty(raw.role)) ev.role = raw.role;
+  if (nonEmpty(raw.name)) ev.name = raw.name;
+  if (nonEmpty(raw.task_id)) ev.task = raw.task_id;
+  if (nonEmpty(raw.report_path)) ev.report = raw.report_path;
+  if (sendPaths && nonEmpty(raw.cwd)) ev.cwd = raw.cwd;
+  return { event: ev };
+}
+
+function deadLetter(entry, secret = "") {
   fs.mkdirSync(CLOUD_DIR, { recursive: true });
-  fs.appendFileSync(DEAD_FILE, JSON.stringify({ at: new Date().toISOString(), ...entry }) + "\n");
+  fs.appendFileSync(DEAD_FILE, redactText(JSON.stringify({ at: new Date().toISOString(), ...entry }), secret) + "\n");
 }
 
 async function call(cfg, method, route, body) {
@@ -155,7 +219,72 @@ async function call(cfg, method, route, body) {
   const text = await resp.text();
   let data = null;
   try { data = JSON.parse(text); } catch { /* keep text */ }
-  return resp.ok ? { ok: true, status: resp.status, data } : { ok: false, status: resp.status, error: text.slice(0, 300) };
+  return resp.ok ? { ok: true, status: resp.status, data } : { ok: false, status: resp.status, error: redactText(text.slice(0, 300), cfg.key) };
+}
+
+async function syncOutbox(cfg, base, hub, hubSupervisors, summary) {
+  let names;
+  try {
+    names = fs.readdirSync(OUTBOX_DIR).filter((n) => n.endsWith(".json")).sort();
+  } catch (err) {
+    if (err?.code !== "ENOENT") summary.error = `read outbox: ${err.message}`;
+    return !summary.error;
+  }
+  let batch = [];
+  let bytes = 0;
+  const remove = (item) => {
+    try { fs.unlinkSync(item.path); } catch (err) { if (err?.code !== "ENOENT") summary.error = `delete outbox ${item.file}: ${err.message}`; }
+  };
+  const flush = async () => {
+    if (batch.length === 0) return true;
+    const res = await call(cfg, "POST", `${base}/events`, { events: batch.map((b) => b.event) });
+    // HTTP 200 is the only delivery acknowledgment; rejected events are dead-lettered but still acknowledged.
+    if (!res.ok || res.status !== 200) { summary.error = `POST events (cloud/outbox): HTTP ${res.status} ${res.error || "expected HTTP 200"}`; return false; }
+    const d = res.data || {};
+    summary.accepted += Number(d.accepted || 0);
+    summary.duplicates += Number(d.duplicates || 0);
+    for (const r of Array.isArray(d.rejected) ? d.rejected : []) {
+      summary.rejected += 1;
+      deadLetter({ file: batch[r.index]?.file || "cloud/outbox", reason: r.reason || "rejected by API", line: batch[r.index]?.text ?? null }, cfg.key);
+    }
+    for (const item of batch) remove(item);
+    batch = []; bytes = 0;
+    return !summary.error;
+  };
+  const rejectLocal = (name, text, reason) => {
+    summary.rejected += 1;
+    deadLetter({ file: path.join("cloud", "outbox", name), reason: `local: ${reason}`, line: text }, cfg.key);
+    remove({ file: path.join("cloud", "outbox", name), path: path.join(OUTBOX_DIR, name) });
+  };
+  for (const name of names) {
+    const filePath = path.join(OUTBOX_DIR, name);
+    const rel = path.join("cloud", "outbox", name);
+    let text = "";
+    let raw = null;
+    let reason = "";
+    try { text = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""); } catch (err) {
+      summary.error = `read outbox ${rel}: ${err.message}`;
+      return false;
+    }
+    try { raw = JSON.parse(text); } catch { reason = "invalid JSON"; }
+    let prepared = null;
+    if (!reason) {
+      const built = buildOutboxEvent(raw, hub, cfg.sendPaths, cfg.key);
+      if (built.reason) reason = built.reason;
+      else {
+        prepared = prepareEvent(JSON.stringify(built.event), hub.hubId, cfg.sendPaths, hubSupervisors);
+        if (prepared.reason) reason = prepared.reason;
+      }
+    }
+    if (reason) { rejectLocal(name, text, reason); if (summary.error) return false; continue; }
+    const size = Buffer.byteLength(JSON.stringify(prepared.event), "utf8") + 1;
+    if (batch.length >= MAX_EVENTS || bytes + size > MAX_BATCH_BYTES) {
+      if (!(await flush())) return false;
+    }
+    batch.push({ event: prepared.event, text, path: filePath, file: rel });
+    bytes += size;
+  }
+  return flush();
 }
 
 export async function sync(cfg) {
@@ -190,7 +319,7 @@ export async function sync(cfg) {
       summary.duplicates += Number(d.duplicates || 0);
       for (const r of Array.isArray(d.rejected) ? d.rejected : []) {
         summary.rejected += 1;
-        deadLetter({ file: rel, reason: r.reason || "rejected by API", line: batch[r.index]?.text ?? null });
+        deadLetter({ file: rel, reason: r.reason || "rejected by API", line: batch[r.index]?.text ?? null }, cfg.key);
       }
       cursor[rel] = batch[batch.length - 1].end;
       writeJson(CURSOR_FILE, cursor);
@@ -203,7 +332,7 @@ export async function sync(cfg) {
       const prepared = prepareEvent(line.text, hub.hubId, cfg.sendPaths, hubSupervisors);
       if (prepared.reason) {
         summary.rejected += 1;
-        deadLetter({ file: rel, reason: `local: ${prepared.reason}`, line: line.text });
+        deadLetter({ file: rel, reason: `local: ${prepared.reason}`, line: line.text }, cfg.key);
         if (batch.length === 0) { cursor[rel] = line.end; writeJson(CURSOR_FILE, cursor); }
         else batch[batch.length - 1].end = line.end;
         continue;
@@ -216,6 +345,8 @@ export async function sync(cfg) {
     if (ok) ok = await flush();
     if (!ok) break;
   }
+
+  if (!summary.error) await syncOutbox(cfg, base, hub, hubSupervisors, summary);
 
   if (!summary.error) status.lastSuccessAt = status.lastRunAt;
   status.lastError = summary.error;

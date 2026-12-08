@@ -861,7 +861,7 @@ EOF
     tmp_json="$(mktemp)"
     "$PASEO" ls -g -a --json > "$tmp_json" 2>&1 || { rm -f "$tmp_json"; die "Không đọc được danh sách agent từ Paseo."; }
     out="$(PYTHONIOENCODING=utf-8 python3 -X utf8 - "$tmp_json" "$DATA" "$grace" "$nudge" "$projs" "$sups" <<'PY'
-import datetime as dt, json, os, sys, tempfile
+import datetime as dt, json, os, re, socket, sys, tempfile
 raw_path, data, grace, nudge, projs, sups = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5].split(), sys.argv[6]
 raw = open(raw_path, encoding="utf-8", errors="replace").read()
 agents = json.loads(raw[raw.find("["):]) if "[" in raw else []
@@ -870,6 +870,40 @@ def utc(s):
     return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")).astimezone(dt.timezone.utc)
 def local(t):
     return t.astimezone().strftime("%d/%m %H:%M")
+def iso_ms(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
+def read_report_kind(report):
+    pat = re.compile(r"^[\s>#-]*[*_`]*\s*(loại|loai|kind)\s*[*_`]*\s*:\s*[*_`]*\s*[*_`]*(RESULT|CHALLENGE|DECISION_REQUEST|BLOCKED)\s*[*_`]*\s*$", re.IGNORECASE)
+    try:
+        with open(report, encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i >= 30:
+                    break
+                m = pat.match(line)
+                if m:
+                    return m.group(2).upper()
+    except Exception:
+        pass
+    return None
+def append_report_kind_event(project, agent, name, report, kind, when):
+    lab = agent.get("labels") or {}
+    hub_id = ""
+    try:
+        with open(os.path.join(data, "hub.json"), encoding="utf-8") as fh:
+            hub_id = json.load(fh).get("hubId", "")
+    except Exception:
+        pass
+    ev = {
+        "ts": iso_ms(when), "hubId": hub_id, "host": socket.gethostname(), "project": project,
+        "by": os.environ.get("PASEO_AGENT_ID", ""), "event": "status", "agentId": str(agent.get("id", "")),
+        "name": name, "report": report, "status": str(agent.get("status", "")), "reportKind": kind,
+    }
+    if lab.get("slp"):
+        ev["role"] = str(lab.get("slp"))
+    out_dir = os.path.join(data, "projects", project)
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "sessions.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
 now = dt.datetime.now(dt.timezone.utc)
 by_id = {a.get("id"): a for a in agents}
 state_path = os.path.join(data, "watch-state.json")
@@ -884,11 +918,6 @@ for p in projs:
         if lab.get("slp-project") != p or not a.get("updatedAt") or utc(a["updatedAt"]) < now - dt.timedelta(hours=48):
             continue
         name = lab.get("slp-name", "")
-        if a.get("status") == "running":
-            idle = (now - utc(a["updatedAt"])).total_seconds() / 60
-            if idle > 90:
-                print(f"[{p}] {name} ({a.get('shortId')}) đang chạy nhưng {idle:.0f} phút chưa cập nhật")
-            continue
         if a.get("archivedAt") or not name:
             continue
         report = lab.get("slp-report") or os.path.join(data, "projects", p, "inbox", f"{name}-report.md")
@@ -896,6 +925,18 @@ for p in projs:
             continue
         rt = dt.datetime.fromtimestamp(os.path.getmtime(report), dt.timezone.utc)
         if rt < utc(a["createdAt"]):
+            continue
+        kind = read_report_kind(report)
+        if kind:
+            rk_key = f"reportKind|{a['id']}|{int(rt.timestamp())}|{kind}"
+            if rk_key not in state:
+                append_report_kind_event(p, a, name, report, kind, now)
+                state[rk_key] = now.isoformat()
+                print(f"[{p}] REPORT {name}: {kind}")
+        if a.get("status") == "running":
+            idle = (now - utc(a["updatedAt"])).total_seconds() / 60
+            if idle > 90:
+                print(f"[{p}] {name} ({a.get('shortId')}) đang chạy nhưng {idle:.0f} phút chưa cập nhật")
             continue
         parent = lab.get("paseo.parent-agent-id", "")
         lead = by_id.get(parent)
@@ -918,9 +959,10 @@ for p in projs:
             print(f"SEND|{target}|{msg_file}")
         state[key] = f"{now.isoformat()}|{count + 1}"
         sent += 1
-if nudge:
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False, indent=2)
+tmp_state = state_path + ".tmp"
+with open(tmp_state, "w", encoding="utf-8") as fh:
+    json.dump(state, fh, ensure_ascii=False, indent=2)
+os.replace(tmp_state, state_path)
 print(f"SUMMARY|{found}|{sent}")
 PY
 )" || { rm -f "$tmp_json"; die "watch lỗi: $out"; }

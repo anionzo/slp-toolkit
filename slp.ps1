@@ -452,6 +452,35 @@ function Add-SessionEvent([string]$projName, $fields) {
   [IO.File]::AppendAllText((Join-Path $dir 'sessions.jsonl'), ($ev | ConvertTo-Json -Compress) + "`n", $Utf8NoBom)
 }
 
+function Read-ReportKind([string]$path) {
+  $pattern = '(?i)^[\s>#-]*[*_`]*\s*(loại|loai|kind)\s*[*_`]*\s*:\s*[*_`]*\s*[*_`]*(RESULT|CHALLENGE|DECISION_REQUEST|BLOCKED)\s*[*_`]*\s*$'
+  try {
+    foreach ($line in @(Get-Content -LiteralPath $path -TotalCount 30 -Encoding utf8 -ErrorAction Stop)) {
+      $m = [regex]::Match([string]$line, $pattern)
+      if ($m.Success) { return $m.Groups[2].Value.ToUpperInvariant() }
+    }
+  } catch { }
+  return $null
+}
+
+function Add-ReportKindEvent([string]$projName, $agent, [string]$agentName, [string]$report, [string]$kind, [datetime]$when) {
+  $hubInfo = Read-HubInfo
+  $hubId = ''
+  if ($hubInfo -and $hubInfo.PSObject.Properties['hubId'] -and $hubInfo.hubId) { $hubId = [string]$hubInfo.hubId }
+  $agentId = ''
+  if ($agent.PSObject.Properties['id'] -and $agent.id) { $agentId = [string]$agent.id }
+  $agentStatus = ''
+  if ($agent.PSObject.Properties['status'] -and $agent.status) { $agentStatus = [string]$agent.status }
+  $ev = [ordered]@{
+    ts = $when.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'"); hubId = $hubId; host = (Get-HostName); project = $projName
+    by = [string]$env:PASEO_AGENT_ID; event = 'status'; agentId = $agentId; name = $agentName; report = $report; status = $agentStatus; reportKind = $kind
+  }
+  if ($agent.PSObject.Properties['labels'] -and $agent.labels -and $agent.labels.PSObject.Properties['slp'] -and $agent.labels.'slp') { $ev.role = [string]$agent.labels.'slp' }
+  $dir = Join-Path $Data "projects\$projName"
+  if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+  [IO.File]::AppendAllText((Join-Path $dir 'sessions.jsonl'), ($ev | ConvertTo-Json -Compress) + "`n", $Utf8NoBom)
+}
+
 function New-AgentRow([string]$id, [string]$roleName, [string]$agentName, [string]$prov, [string]$mdl, [string]$task, [string]$st) {
   return [pscustomobject]@{ Line = $null; Time = (Get-Date -Format 'yyyy-MM-dd HH:mm'); Name = $agentName; Role = $roleName; Provider = $prov; Model = $mdl; Id = $id; Task = $task; Status = $st }
 }
@@ -777,15 +806,25 @@ switch ($Cmd) {
       foreach ($a in $mine) {
         $agentName = [string]$a.labels.'slp-name'
         $upd = To-Utc $a.updatedAt
-        if ($a.status -eq 'running') {
-          if (($now - $upd).TotalMinutes -gt 90) { Write-Host ("[{0}] {1} ({2}) đang chạy nhưng {3:N0} phút chưa cập nhật" -f $p, $agentName, $a.shortId, ($now - $upd).TotalMinutes) }
-          continue
-        }
         if ($a.archivedAt) { continue }
         $report = if ($a.labels.'slp-report') { [string]$a.labels.'slp-report' } else { Join-Path $Data "projects\$p\inbox\$agentName-report.md" }
         if (-not $agentName -or -not (Test-Path -LiteralPath $report)) { continue }
         $rt = (Get-Item -LiteralPath $report).LastWriteTimeUtc
         if ($rt -lt (To-Utc $a.createdAt)) { continue }
+        $kind = Read-ReportKind $report
+        if ($kind) {
+          $mtimeSec = [DateTimeOffset]::new($rt).ToUnixTimeSeconds()
+          $rkKey = "reportKind|$($a.id)|$mtimeSec|$kind"
+          if (-not $wstate.Contains($rkKey)) {
+            Add-ReportKindEvent $p $a $agentName $report $kind $now
+            $wstate[$rkKey] = $now.ToString('o')
+            Write-Host "[$p] REPORT $agentName`: $kind"
+          }
+        }
+        if ($a.status -eq 'running') {
+          if (($now - $upd).TotalMinutes -gt 90) { Write-Host ("[{0}] {1} ({2}) đang chạy nhưng {3:N0} phút chưa cập nhật" -f $p, $agentName, $a.shortId, ($now - $upd).TotalMinutes) }
+          continue
+        }
         $parentId = [string]$a.labels.'paseo.parent-agent-id'
         $lead = if ($parentId) { $byId[$parentId] } else { $null }
         if (-not $lead -or $lead.status -eq 'running' -or (To-Utc $lead.updatedAt) -ge $rt -or ($now - $rt).TotalMinutes -lt $Grace) { continue }
@@ -808,7 +847,7 @@ switch ($Cmd) {
         $wstate[$key] = "$($now.ToString('o'))|$($count + 1)"; $sent++
       }
     }
-    if ($Nudge) { Write-JsonFile $statePath $wstate }
+    Write-JsonFile $statePath $wstate
     Write-Host ("[{0}] watch: {1} agent chờ Lead, đã nhắc {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $found, $sent)
     # Hub có <SLP_HOME>/cloud.json thì cùng lịch đẩy hub.json + sessions.jsonl lên sổ đăng ký SLP của Itsaplan.
     $syncScript = Join-Path $Hub 'bridge\itsaplan\slp-cloud.mjs'

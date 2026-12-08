@@ -24,6 +24,8 @@ if (args[0] === "status") {
   out(readState());
 } else if (args[0] === "workspace" && args[1] === "rename") {
   out({});
+} else if (args[0] === "ls") {
+  try { out(JSON.parse(fs.readFileSync(process.env.MOCK_PASEO_AGENTS, "utf8"))); } catch { out([]); }
 } else if (args[0] === "run") {
   let cwd = "";
   for (let i = 0; i < args.length; i++) if (args[i] === "--cwd") cwd = args[i + 1] || "";
@@ -162,4 +164,92 @@ test("slp.sh run writes workspaceId and issueKey only when present on created ev
   const raw = fs.readFileSync(path.join(f.slpHome, "projects", "demo", "sessions.jsonl"), "utf8");
   assert.equal(raw.includes('"issueKey":""'), false);
   assert.equal(raw.includes('"workspaceId":""'), false);
+});
+
+function watchFixture(f, reportText) {
+  addProject(f);
+  const inbox = path.join(f.slpHome, "projects", "demo", "inbox");
+  fs.mkdirSync(inbox, { recursive: true });
+  const report = path.join(inbox, "peer-watch-report.md");
+  fs.writeFileSync(report, reportText);
+  const now = Date.now();
+  const created = new Date(now - 3600_000).toISOString();
+  const updated = new Date(now - 120_000).toISOString();
+  const agentsFile = path.join(f.tmp, "agents.json");
+  fs.writeFileSync(agentsFile, JSON.stringify([
+    { id: "lead-1", shortId: "lead-1", status: "idle", createdAt: created, updatedAt: updated, labels: {} },
+    {
+      id: "agent-watch-1", shortId: "agent-w", status: "idle", createdAt: created, updatedAt: new Date(now).toISOString(),
+      labels: { "slp-project": "demo", "slp-name": "peer-watch", slp: "peer", "slp-report": report, "paseo.parent-agent-id": "lead-1" },
+    },
+  ]));
+  return { report, env: { ...f.env, MOCK_PASEO_AGENTS: agentsFile } };
+}
+
+function reportKindEvents(f) {
+  const file = path.join(f.slpHome, "projects", "demo", "sessions.jsonl");
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((e) => e.reportKind);
+}
+
+test("slp.sh watch records reportKind once per agent, report mtime and kind without waiting for grace", () => {
+  const f = fixture();
+  const w = watchFixture(f, "# Báo cáo\n**Loại:** **result**\n\nbody SECRET-BODY must not be copied\n");
+
+  let r = runSlp(f, ["watch", "demo"], w.env);
+  assert.equal(r.status, 0, r.stderr);
+  let events = reportKindEvents(f);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].event, "status");
+  assert.equal(events[0].agentId, "agent-watch-1");
+  assert.equal(events[0].project, "demo");
+  assert.equal(events[0].name, "peer-watch");
+  assert.equal(events[0].role, "peer");
+  assert.equal(events[0].report, w.report);
+  assert.equal(events[0].status, "idle");
+  assert.equal(events[0].reportKind, "RESULT");
+  assert.equal(fs.readFileSync(path.join(f.slpHome, "projects", "demo", "sessions.jsonl"), "utf8").includes("SECRET-BODY"), false);
+
+  r = runSlp(f, ["watch", "demo"], w.env);
+  assert.equal(r.status, 0, r.stderr);
+  events = reportKindEvents(f);
+  assert.equal(events.length, 1);
+
+  fs.writeFileSync(w.report, "# Báo cáo\nKind: BLOCKED\n\nnew body\n");
+  const later = new Date(Date.now() + 2000);
+  fs.utimesSync(w.report, later, later);
+  r = runSlp(f, ["watch", "demo"], w.env);
+  assert.equal(r.status, 0, r.stderr);
+  events = reportKindEvents(f);
+  assert.equal(events.length, 2);
+  assert.deepEqual(events.map((e) => e.reportKind), ["RESULT", "BLOCKED"]);
+});
+
+test("slp.sh watch --nudge also records reportKind before grace and ignores an unknown kind", () => {
+  const f = fixture();
+  const w = watchFixture(f, "# Báo cáo\nloại: CHALLENGE\n");
+  let r = runSlp(f, ["watch", "demo", "--nudge", "--grace", "10"], w.env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(reportKindEvents(f).length, 1);
+  assert.equal(reportKindEvents(f)[0].reportKind, "CHALLENGE");
+
+  const bad = fixture();
+  const wb = watchFixture(bad, "# Báo cáo\nLoại: DONE\n");
+  r = runSlp(bad, ["watch", "demo", "--nudge"], wb.env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(reportKindEvents(bad).length, 0);
+});
+
+test("slp.sh watch records a finished report even while Paseo still marks the agent running", () => {
+  const f = fixture();
+  const w = watchFixture(f, "# Báo cáo\nKind: DECISION_REQUEST\n");
+  const agents = JSON.parse(fs.readFileSync(w.env.MOCK_PASEO_AGENTS, "utf8"));
+  agents[1].status = "running";
+  fs.writeFileSync(w.env.MOCK_PASEO_AGENTS, JSON.stringify(agents));
+  const r = runSlp(f, ["watch", "demo"], w.env);
+  assert.equal(r.status, 0, r.stderr);
+  const events = reportKindEvents(f);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].status, "running");
+  assert.equal(events[0].reportKind, "DECISION_REQUEST");
 });
