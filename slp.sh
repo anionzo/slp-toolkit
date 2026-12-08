@@ -54,6 +54,7 @@ Tùy chọn cho run:
   --inbox <home|local>             home: SLP_HOME; local: <repo>/.slp/inbox (tự ignore qua .git/info/exclude; codex tự mặc định local)
   --rigour <standard|high>         high: đính kèm skill Foundational Thinking + Statechart + Invariants
   --task-id <id>                   Task ID tương quan (mặc định ID Knowns hoặc slp-<name>)
+  --issue-key <KEY-N>              Khóa issue Itsaplan gắn với session (ghi vào sessions.jsonl)
   --origin <user|lead|bot:id>      Nguồn kích hoạt (cho Event-Bridge loop-guard)
   --name <tên-agent>               Tên agent (chữ thường, số, gạch ngang)
   --worktree [--base <nhánh>]      Dùng 1 worktree dùng chung do Paseo quản lý (chỉ khi cần)
@@ -777,13 +778,21 @@ EOF
     hf="$DATA/hub.json"
     case "$action" in
       register)
-        IFS='|' read -r o_id o_name o_at o_by o_byp <<EOF
-$(if [ -f "$hf" ]; then slp_json json_fields hubId name installedAt installedByAgent installedByProvider < "$hf"; else printf '||||'; fi)
+        IFS='|' read -r o_id o_name o_at o_by o_byp o_server <<EOF
+$(if [ -f "$hf" ]; then slp_json json_fields hubId name installedAt installedByAgent installedByProvider paseoServerId < "$hf"; else printf '|||||'; fi)
 EOF
         PASEO="$(resolve_paseo 2>/dev/null)" || PASEO=""
         IFS='|' read -r c_p c_m c_t c_id <<EOF
 $(caller_spec)
 EOF
+        server_id=""
+        if [ -n "$PASEO" ]; then
+          server_id="$(printf '%s' "$("$PASEO" status --json 2>/dev/null || true)" | slp_json json_fields serverId 2>/dev/null || true)"
+        fi
+        if [ -z "$server_id" ] && [ -f "$HOME/.paseo/server-id" ]; then
+          server_id="$(tr -d '\r\n' < "$HOME/.paseo/server-id")"
+        fi
+        [ -n "$server_id" ] || server_id="$o_server"
         now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         if [ -z "$o_id" ]; then
           o_id="$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null || node -e 'console.log(require("crypto").randomUUID())')"
@@ -791,12 +800,14 @@ EOF
         fi
         [ -n "$hub_name" ] || hub_name="${o_name:-$(basename "$DATA" | tr '[:upper:]' '[:lower:]')}"
         case "$(uname -s)" in Darwin) os=macos ;; Linux) os=linux ;; MINGW*|MSYS*|CYGWIN*) os=windows ;; *) os="$(uname -s)" ;; esac
-        projs_json="$(slp_json reg_ls "$REGISTRY" | grep -v '^EMPTY$' | cut -d'|' -f1 | while read -r p; do printf '"%s",' "$(json_esc "$p")"; done)"
+        projs_json="$(slp_json reg_ls "$REGISTRY" | awk -F'|' '$0 != "EMPTY" { print $1 }' | while read -r p; do printf '"%s",' "$(json_esc "$p")"; done)"
         by_p="$o_byp"; [ -n "$by_p" ] || { [ -n "$c_p" ] && by_p="$c_p${c_m:+/$c_m}"; }
-        printf '{\n  "hubId": "%s",\n  "name": "%s",\n  "host": "%s",\n  "os": "%s",\n  "path": "%s",\n  "toolkitPath": "%s",\n  "toolkitRemote": "%s",\n  "toolkitCommit": "%s",\n  "installedAt": "%s",\n  "installedByAgent": "%s",\n  "installedByProvider": "%s",\n  "updatedAt": "%s",\n  "updatedByAgent": "%s",\n  "projects": [%s]\n}\n' \
+        server_json=""
+        [ -z "$server_id" ] || server_json="  \"paseoServerId\": \"$(json_esc "$server_id")\","$'\n'
+        printf '{\n  "hubId": "%s",\n  "name": "%s",\n  "host": "%s",\n  "os": "%s",\n  "path": "%s",\n  "toolkitPath": "%s",\n  "toolkitRemote": "%s",\n  "toolkitCommit": "%s",\n  "installedAt": "%s",\n  "installedByAgent": "%s",\n  "installedByProvider": "%s",\n  "updatedAt": "%s",\n  "updatedByAgent": "%s",\n%s  "projects": [%s]\n}\n' \
           "$(json_esc "$o_id")" "$(json_esc "$hub_name")" "$(json_esc "$(host_name)")" "$os" "$(json_esc "$DATA")" "$(json_esc "$HUB")" \
           "$(json_esc "$(git -C "$HUB" remote get-url origin 2>/dev/null || true)")" "$(json_esc "$(git -C "$HUB" rev-parse --short HEAD 2>/dev/null || true)")" \
-          "${o_at:-$now}" "$(json_esc "${o_by:-${PASEO_AGENT_ID:-}}")" "$(json_esc "$by_p")" "$now" "$(json_esc "${PASEO_AGENT_ID:-}")" "${projs_json%,}" > "$hf"
+          "${o_at:-$now}" "$(json_esc "${o_by:-${PASEO_AGENT_ID:-}}")" "$(json_esc "$by_p")" "$now" "$(json_esc "${PASEO_AGENT_ID:-}")" "$server_json" "${projs_json%,}" > "$hf"
         echo "Đã ghi danh tính hub '$hub_name' ($o_id) -> $hf"
         ;;
       "") ;;
@@ -1028,7 +1039,7 @@ EOF
 
   run)
     proj=""; task_arg=""; role="peer"; name=""; cli_p=""; cli_m=""; cli_mode=""; cli_think=""
-    cli_ib=""; rigour="standard"; task_id=""; origin="user"
+    cli_ib=""; rigour="standard"; task_id=""; issue_key=""; origin="user"
     worktree=0; base_branch=""; wait_flag=0; dry_run=0; json_out=0
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -1041,6 +1052,10 @@ EOF
         --inbox) cli_ib="${2:-}"; shift 2 ;;
         --rigour) rigour="${2:-}"; shift 2 ;;
         --task-id) task_id="${2:-}"; shift 2 ;;
+        --issue-key)
+          issue_key="${2:-}"
+          case "$issue_key" in ""|--*) die "--issue-key cần một khóa issue không rỗng, ví dụ ITSAP-2" ;; esac
+          shift 2 ;;
         --origin) origin="${2:-}"; shift 2 ;;
         --name) name="${2:-}"; shift 2 ;;
         --project|-p) proj="${2:-}"; shift 2 ;;
@@ -1202,14 +1217,14 @@ EOF
 
     run_json() {
       slp_json json_obj agentId "$1" name "$name" role "$role" project "$proj" cwd "$2" reportPath "$report_file" \
-        inboxDir "$inbox_dir" workspaceId "$3" taskId "$eff_task_id" origin "$origin" provider "$eff_p" model "$eff_m" dryRun "$4"
+        inboxDir "$inbox_dir" workspaceId "$3" taskId "$eff_task_id" issueKey "$issue_key" origin "$origin" provider "$eff_p" model "$eff_m" dryRun "$4"
     }
     if [ "$dry_run" -eq 1 ] && [ "$json_out" -eq 1 ]; then
       run_json "" "$run_dir" "$ws_id" true
       exit 0
     fi
     if [ "$dry_run" -eq 1 ]; then
-      echo "[DryRun] Role=$role Provider=$eff_p Model=$eff_m Mode=$eff_mode Thinking=$eff_think Inbox=${ib_mode}(${ib_src}) Rigour=$rigour TaskId=$eff_task_id Origin=$origin (source=$eff_src)"
+      echo "[DryRun] Role=$role Provider=$eff_p Model=$eff_m Mode=$eff_mode Thinking=$eff_think Inbox=${ib_mode}(${ib_src}) Rigour=$rigour TaskId=$eff_task_id IssueKey=$issue_key Origin=$origin (source=$eff_src)"
       printf '[DryRun] paseo'; printf ' | %s' "${args[@]}"; printf '\n'
       exit 0
     fi
@@ -1222,6 +1237,7 @@ EOF
     if [ -z "$ws_id" ]; then
       ws_raw="$("$PASEO" workspace ls --json 2>&1 || true)"
       new_ws="$(printf '%s' "$ws_raw" | slp_json ws_find "$run_dir")"
+      [ -z "$new_ws" ] || ws_id="$new_ws"
       [ -n "$new_ws" ] && "$PASEO" workspace rename "$new_ws" "SLP $proj" >/dev/null 2>&1 || true
     fi
     real_run="$(cd "$run_dir" && pwd)"
@@ -1246,7 +1262,10 @@ EOF
       [ "$json_out" -eq 1 ] || echo "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$proj'. Sửa bằng: ./slp.sh session $proj add $caller --role <vai-trò> --name <tên>"
     fi
     agents_row "$(date '+%Y-%m-%d %H:%M')" "$name" "$role" "$eff_p" "$eff_m" "$agent_id" "$task_rel" "đang làm" >> "$state/agents.md"
-    session_event "$proj" "event=created" "agentId=$agent_id" "parentId=${PASEO_AGENT_ID:-}" "name=$name" "role=$role" "provider=$eff_p" "model=$eff_m" "thinking=$eff_think" "task=$task_rel" "report=$report_file" "cwd=$run_dir"
+    event_fields=("event=created" "agentId=$agent_id" "parentId=${PASEO_AGENT_ID:-}" "name=$name" "role=$role" "provider=$eff_p" "model=$eff_m" "thinking=$eff_think" "task=$task_rel" "report=$report_file" "cwd=$run_dir")
+    [ -z "$ws_id" ] || event_fields+=("workspaceId=$ws_id")
+    [ -z "$issue_key" ] || event_fields+=("issueKey=$issue_key")
+    session_event "$proj" "${event_fields[@]}"
     if [ "$json_out" -eq 1 ]; then
       if [ -z "$ws_id" ]; then
         ws_id="$(printf '%s' "$("$PASEO" workspace ls --json 2>&1 || true)" | slp_json ws_find "$run_dir")"

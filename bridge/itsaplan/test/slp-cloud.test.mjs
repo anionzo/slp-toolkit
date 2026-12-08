@@ -10,7 +10,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-cloud-"));
 process.env.SLP_HOME = home;
 const HUB = "8ee7f37a-5eb3-4e66-991d-b03718dbed32";
 fs.writeFileSync(path.join(home, "hub.json"), "\uFEFF" + JSON.stringify({
-  hubId: HUB, name: "sup", host: "H", os: "windows", path: "C:/hub", toolkitCommit: "abc",
+  hubId: HUB, name: "sup", host: "H", os: "windows", path: "C:/hub", toolkitCommit: "abc", paseoServerId: "srv_test",
   installedAt: "2026-12-05T03:32:15.9614495Z", updatedAt: "", projects: ["demo"],
 }));
 const jsonl = path.join(home, "projects", "demo", "sessions.jsonl");
@@ -53,6 +53,7 @@ test("slp-cloud sync", async (t) => {
     assert.equal(s.error, null);
     assert.equal(seen.puts[0].installedAt, "2026-12-05T03:32:15.961Z");
     assert.equal(seen.puts[0].updatedAt, undefined);
+    assert.equal(seen.puts[0].paseoServerId, "srv_test");
     assert.equal(seen.batches.length, 1);
     assert.deepEqual(seen.batches[0].map((e) => e.agentId), ["a1", "bad", "a2"]);
     assert.equal(seen.batches[0][0].ts, "2026-12-05T03:32:16.374Z");
