@@ -31,8 +31,8 @@
     -Model <model>   -Mode <mode>   -Thinking <id>          (ghi đè 1 lần; không truyền sẽ lấy từ project -> global -> tự dò)
     -Inbox home|local                                       (home: SLP_HOME; local: <repo>/.slp/inbox, tự ignore qua .git/info/exclude; codex tự mặc định local)
     -Rigour standard|high                                   (high: đính kèm skill Foundational Thinking + Statechart + Invariants)
-    -TaskId <id>   -IssueKey <KEY-N>                          (khóa issue Itsaplan gắn với session, ghi vào sessions.jsonl)
-    -Origin <user|lead|bot:id>                                 (nhãn tương quan sẵn cho Event-Bridge)
+    -TaskId <id>   -IssueKey <KEY-N>                        (khóa issue Itsaplan gắn với session, ghi vào sessions.jsonl)
+    -Origin <user|lead|bot:id>                              (nhãn tương quan sẵn cho Event-Bridge)
     -Name <tên-agent>   -Wait   -DryRun
     -Json                                                   (in đúng một dòng JSON {agentId, name, cwd, reportPath, ...} cho máy đọc, vd. bridge/itsaplan)
     -Worktree [-Base <nhánh>]                               (chỉ khi người dùng yêu cầu: 1 worktree dùng chung do Paseo quản lý)
@@ -703,10 +703,8 @@ switch ($Cmd) {
       if (-not $serverId) {
         $serverIdFile = Join-Path (Join-Path $HOME '.paseo') 'server-id'
         if (Test-Path -LiteralPath $serverIdFile -PathType Leaf) {
-          try {
-            $rawServerId = Get-Content -LiteralPath $serverIdFile -Raw -Encoding utf8 -ErrorAction Stop
-            $serverId = ([string]$rawServerId) -replace '\s', ''
-          } catch { $serverId = '' }
+          $rawServerId = Get-Content -LiteralPath $serverIdFile -Raw -Encoding utf8 -ErrorAction SilentlyContinue
+          $serverId = ([string]$rawServerId) -replace '\s', ''
         }
       }
       if (-not $serverId -and $info -and $info.paseoServerId) { $serverId = [string]$info.paseoServerId }
