@@ -789,7 +789,7 @@ EOF
         if [ -n "$PASEO" ]; then
           server_id="$(printf '%s' "$("$PASEO" status --json 2>/dev/null || true)" | slp_json json_fields serverId 2>/dev/null || true)"
         fi
-        if [ -z "$server_id" ] && [ -r "$HOME/.paseo/server-id" ]; then
+        if [ -z "$server_id" ] && [ -f "$HOME/.paseo/server-id" ] && [ -r "$HOME/.paseo/server-id" ]; then
           server_id="$(tr -d '[:space:]' < "$HOME/.paseo/server-id")"
         fi
         [ -n "$server_id" ] || server_id="$o_server"

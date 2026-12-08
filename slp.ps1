@@ -707,7 +707,7 @@ switch ($Cmd) {
           $serverId = ([string]$rawServerId) -replace '\s', ''
         }
       }
-      if (-not $serverId -and $info -and $info.paseoServerId) { $serverId = [string]$info.paseoServerId }
+      if (-not $serverId -and $info -and $info.PSObject.Properties['paseoServerId'] -and $info.paseoServerId) { $serverId = [string]$info.paseoServerId }
       $git = { param($a) try { $o = & git -C $Hub @a 2>$null; if ($LASTEXITCODE -eq 0) { ($o | Select-Object -First 1) } else { '' } } catch { '' } }
       $now = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
       $os = if ($IsWin) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linux' }
@@ -952,7 +952,7 @@ switch ($Cmd) {
 
     $runInfo = [ordered]@{
       agentId = $null; name = $Name; role = $Role; project = $projName; cwd = $runDir; reportPath = $reportFile
-      inboxDir = $inboxDir; workspaceId = $wsId; taskId = $effTaskId; issueKey = $IssueKey; origin = $Origin; provider = $effProvider; model = $effModel
+      inboxDir = $inboxDir; workspaceId = $wsId; taskId = $effTaskId; issueKey = $(if ($IssueKey) { $IssueKey } else { $null }); origin = $Origin; provider = $effProvider; model = $effModel
     }
     if ($DryRun -and $Json) { $runInfo['dryRun'] = $true; ($runInfo | ConvertTo-Json -Compress); break }
     if ($DryRun) {
@@ -996,6 +996,7 @@ switch ($Cmd) {
     Add-SessionEvent $projName $createdEvent
     if ($Json) {
       $runInfo['agentId'] = $id; $runInfo['cwd'] = $created.cwd
+      if (-not $runInfo['workspaceId'] -and $wsId) { $runInfo['workspaceId'] = $wsId }
       if (-not $runInfo['workspaceId']) { $runInfo['workspaceId'] = Find-Workspace $runDir }
       ($runInfo | ConvertTo-Json -Compress)
       break
