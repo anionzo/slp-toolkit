@@ -31,7 +31,8 @@
     -Model <model>   -Mode <mode>   -Thinking <id>          (ghi đè 1 lần; không truyền sẽ lấy từ project -> global -> tự dò)
     -Inbox home|local                                       (home: SLP_HOME; local: <repo>/.slp/inbox, tự ignore qua .git/info/exclude; codex tự mặc định local)
     -Rigour standard|high                                   (high: đính kèm skill Foundational Thinking + Statechart + Invariants)
-    -TaskId <id>   -Origin <user|lead|bot:id>               (nhãn tương quan sẵn cho Event-Bridge)
+    -TaskId <id>   -IssueKey <KEY-N>                          (khóa issue Itsaplan gắn với session, ghi vào sessions.jsonl)
+    -Origin <user|lead|bot:id>                                 (nhãn tương quan sẵn cho Event-Bridge)
     -Name <tên-agent>   -Wait   -DryRun
     -Json                                                   (in đúng một dòng JSON {agentId, name, cwd, reportPath, ...} cho máy đọc, vd. bridge/itsaplan)
     -Worktree [-Base <nhánh>]                               (chỉ khi người dùng yêu cầu: 1 worktree dùng chung do Paseo quản lý)
@@ -51,6 +52,7 @@ param(
   [ValidateSet('', 'home', 'local')][string]$Inbox = '',
   [ValidateSet('standard', 'high')][string]$Rigour = 'standard',
   [string]$TaskId,
+  [string]$IssueKey,
   [string]$Origin = 'user',
   [string]$Status,
   [switch]$Worktree,
@@ -688,6 +690,26 @@ switch ($Cmd) {
     if ($Arg1 -eq 'register') {
       $caller = $null
       try { $Paseo = Resolve-PaseoPath; $caller = Get-CallerAgentSpec } catch { }
+      $serverId = ''
+      try {
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $statusRaw = (& $Paseo 'status' '--json' 2>$null | Out-String) } finally { $ErrorActionPreference = $prevEap }
+        $statusIdx = $statusRaw.IndexOf('{')
+        if ($statusIdx -ge 0) {
+          $statusInfo = $statusRaw.Substring($statusIdx) | ConvertFrom-Json
+          $serverId = [string]$statusInfo.serverId
+        }
+      } catch { $serverId = '' }
+      if (-not $serverId) {
+        $serverIdFile = Join-Path (Join-Path $HOME '.paseo') 'server-id'
+        if (Test-Path -LiteralPath $serverIdFile -PathType Leaf) {
+          try {
+            $rawServerId = Get-Content -LiteralPath $serverIdFile -Raw -Encoding utf8 -ErrorAction Stop
+            $serverId = ([string]$rawServerId) -replace '\s', ''
+          } catch { $serverId = '' }
+        }
+      }
+      if (-not $serverId -and $info -and $info.paseoServerId) { $serverId = [string]$info.paseoServerId }
       $git = { param($a) try { $o = & git -C $Hub @a 2>$null; if ($LASTEXITCODE -eq 0) { ($o | Select-Object -First 1) } else { '' } } catch { '' } }
       $now = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
       $os = if ($IsWin) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linux' }
@@ -707,6 +729,7 @@ switch ($Cmd) {
         updatedByAgent      = [string]$env:PASEO_AGENT_ID
         projects            = @((Read-Registry).Keys)
       }
+      if ($serverId) { $obj['paseoServerId'] = $serverId }
       Write-JsonFile $HubFile $obj
       Write-Host "Đã ghi danh tính hub '$($obj.name)' ($($obj.hubId)) -> $HubFile"
       $info = Read-HubInfo
@@ -802,6 +825,10 @@ switch ($Cmd) {
   }
 
   'run' {
+    $issueKeyCompact = ([string]$IssueKey) -replace '\s', ''
+    if ($PSBoundParameters.ContainsKey('IssueKey') -and $issueKeyCompact.Length -eq 0) {
+      throw '-IssueKey không được rỗng hoặc chỉ gồm khoảng trắng (ví dụ ITSAP-2).'
+    }
     $projName = if ($Project) { $Project } else { $Arg1 }
     $taskArg = if ($Project) { $Arg1 } else { $Arg2 }
     $projPath = Get-ProjectPath $projName
@@ -927,11 +954,11 @@ switch ($Cmd) {
 
     $runInfo = [ordered]@{
       agentId = $null; name = $Name; role = $Role; project = $projName; cwd = $runDir; reportPath = $reportFile
-      inboxDir = $inboxDir; workspaceId = $wsId; taskId = $effTaskId; origin = $Origin; provider = $effProvider; model = $effModel
+      inboxDir = $inboxDir; workspaceId = $wsId; taskId = $effTaskId; issueKey = $IssueKey; origin = $Origin; provider = $effProvider; model = $effModel
     }
     if ($DryRun -and $Json) { $runInfo['dryRun'] = $true; ($runInfo | ConvertTo-Json -Compress); break }
     if ($DryRun) {
-      Write-Host "[DryRun] Role=$Role Provider=$effProvider Model=$effModel Mode=$effMode Thinking=$effThinking Inbox=$($ib.Mode)($($ib.Source)) Rigour=$Rigour TaskId=$effTaskId Origin=$Origin (source=$($eff.Source))"
+      Write-Host "[DryRun] Role=$Role Provider=$effProvider Model=$effModel Mode=$effMode Thinking=$effThinking Inbox=$($ib.Mode)($($ib.Source)) Rigour=$Rigour TaskId=$effTaskId IssueKey=$IssueKey Origin=$Origin (source=$($eff.Source))"
       Write-Host "[DryRun] paseo $($cliArgs -join ' | ')"
       break
     }
@@ -944,7 +971,10 @@ switch ($Cmd) {
     $cwd = Normalize-PathForCompare $created.cwd
     if (-not $wsId) {
       $ws = Find-Workspace $runDir
-      if ($ws) { $null = Invoke-Paseo @('workspace', 'rename', $ws, "SLP $projName") }
+      if ($ws) {
+        $wsId = $ws
+        $null = Invoke-Paseo @('workspace', 'rename', $ws, "SLP $projName")
+      }
     }
     if ($cwd -ne (Normalize-PathForCompare $runDir)) {
       $null = Invoke-Paseo @('stop', $id)
@@ -962,7 +992,10 @@ switch ($Cmd) {
       if (-not $Json) { Write-Host "Đã ghi sổ session gọi lệnh ($caller) làm lead của '$projName'. Sửa bằng: .\slp.ps1 session $projName add $caller -Role <vai-trò> -Name <tên>" }
     }
     Save-AgentRow $agentsFile (New-AgentRow $id $Role $Name $effProvider $effModel $taskRel 'đang làm')
-    Add-SessionEvent $projName ([ordered]@{ event = 'created'; agentId = $id; parentId = [string]$env:PASEO_AGENT_ID; name = $Name; role = $Role; provider = $effProvider; model = $effModel; thinking = $effThinking; task = $taskRel; report = $reportFile; cwd = $runDir })
+    $createdEvent = [ordered]@{ event = 'created'; agentId = $id; parentId = [string]$env:PASEO_AGENT_ID; name = $Name; role = $Role; provider = $effProvider; model = $effModel; thinking = $effThinking; task = $taskRel; report = $reportFile; cwd = $runDir }
+    if ($wsId) { $createdEvent['workspaceId'] = [string]$wsId }
+    if ($IssueKey) { $createdEvent['issueKey'] = [string]$IssueKey }
+    Add-SessionEvent $projName $createdEvent
     if ($Json) {
       $runInfo['agentId'] = $id; $runInfo['cwd'] = $created.cwd
       if (-not $runInfo['workspaceId']) { $runInfo['workspaceId'] = Find-Workspace $runDir }
