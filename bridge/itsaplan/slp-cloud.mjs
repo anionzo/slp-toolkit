@@ -79,7 +79,7 @@ export function hubBody(hub, sendPaths) {
 }
 
 // Returns { event } or { reason } for one sessions.jsonl line.
-export function prepareEvent(line, hubId, sendPaths) {
+export function prepareEvent(line, hubId, sendPaths, multiProjectSupervisors = new Set()) {
   if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) return { reason: "line exceeds 16 KiB" };
   let raw;
   try { raw = JSON.parse(line); } catch { return { reason: "invalid JSON" }; }
@@ -97,6 +97,8 @@ export function prepareEvent(line, hubId, sendPaths) {
   if (!ISO.test(ev.ts)) return { reason: "invalid ts" };
   if (!EVENT_KINDS.has(ev.event)) return { reason: `unknown event ${ev.event}` };
   if (ev.hubId && ev.hubId !== hubId) return { reason: "hubId differs from hub.json" };
+  // One registry row cannot represent every project ledger of a hub-wide supervisor; an empty project avoids picking the last one.
+  if (ev.role === "supervisor" && multiProjectSupervisors.has(ev.agentId)) ev.project = "";
   return { event: ev };
 }
 
@@ -113,6 +115,24 @@ export function readNewLines(file, offset) {
     start = i + 1;
   }
   return lines;
+}
+
+function multiProjectSupervisors(files) {
+  const projectsByAgent = new Map();
+  for (const rel of files) {
+    let text;
+    try { text = fs.readFileSync(path.join(HOME, rel), "utf8").replace(/^\uFEFF/, ""); } catch { continue; }
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let raw;
+      try { raw = JSON.parse(line); } catch { continue; }
+      if (raw?.role !== "supervisor" || typeof raw.agentId !== "string" || typeof raw.project !== "string" || !raw.project) continue;
+      const projects = projectsByAgent.get(raw.agentId) || new Set();
+      projects.add(raw.project);
+      projectsByAgent.set(raw.agentId, projects);
+    }
+  }
+  return new Set([...projectsByAgent].filter(([, projects]) => projects.size > 1).map(([agentId]) => agentId));
 }
 
 function deadLetter(entry) {
@@ -155,6 +175,7 @@ export async function sync(cfg) {
   const files = summary.error || !fs.existsSync(projectsDir) ? [] : fs.readdirSync(projectsDir)
     .map((p) => path.join("projects", p, "sessions.jsonl"))
     .filter((rel) => fs.existsSync(path.join(HOME, rel)));
+  const hubSupervisors = multiProjectSupervisors(files);
 
   for (const rel of files) {
     const lines = readNewLines(path.join(HOME, rel), Number(cursor[rel] || 0));
@@ -179,7 +200,7 @@ export async function sync(cfg) {
     let ok = true;
     for (const line of lines) {
       if (!line.text.trim()) continue;
-      const prepared = prepareEvent(line.text, hub.hubId, cfg.sendPaths);
+      const prepared = prepareEvent(line.text, hub.hubId, cfg.sendPaths, hubSupervisors);
       if (prepared.reason) {
         summary.rejected += 1;
         deadLetter({ file: rel, reason: `local: ${prepared.reason}`, line: line.text });

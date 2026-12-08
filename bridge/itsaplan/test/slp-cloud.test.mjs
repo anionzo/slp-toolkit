@@ -85,4 +85,18 @@ test("slp-cloud sync", async (t) => {
     assert.equal(seen.puts.at(-1).path, undefined);
     assert.equal(seen.batches.at(-1)[0].cwd, undefined);
   });
+
+  await t.test("a supervisor in several project ledgers syncs with an empty project", async () => {
+    const other = path.join(home, "projects", "other", "sessions.jsonl");
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    fs.appendFileSync(jsonl, line({ agentId: "sup1", event: "registered", role: "supervisor" }) + "\n");
+    fs.writeFileSync(other, line({ agentId: "sup1", event: "registered", role: "supervisor", project: "other" }) + "\n");
+    fs.appendFileSync(jsonl, line({ agentId: "sup2", event: "registered", role: "supervisor" }) + "\n");
+    await sync(cfg);
+    const events = seen.batches.flat();
+    const multi = events.filter((e) => e.agentId === "sup1");
+    assert.equal(multi.length, 2);
+    assert.deepEqual(multi.map((e) => e.project), ["", ""]);
+    assert.equal(events.find((e) => e.agentId === "sup2").project, "demo");
+  });
 });
