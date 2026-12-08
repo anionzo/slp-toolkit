@@ -3,10 +3,10 @@
 Kho mẫu công khai, chạy được trên **Windows, macOS và Linux**, dùng chung cho nhiều AI coding agent (**Antigravity `agy`**, **Claude Code**, **OpenAI Codex**, **OpenCode**, **Pi**, **Grok**, **Cursor**, **GitHub Copilot**…):
 
 1. **Bộ công cụ SLP (Supervisor – Lead – Peer) trên [Paseo](https://paseo.sh)**: Điều phối nhiều AI agent độc lập trên nhiều project, **đổi provider/model linh hoạt theo từng vai trò hoặc từng project** (`use` / `config`), quản lý `inbox` thông minh (`home` / `local` tương thích sandbox Codex + `archive/`), gắn sẵn nhãn Event-Bridge (`slp-task`, `slp-origin`, `slp-report`).
-2. **4 Skill chuẩn mở (`.agents/skills/`)**:
+2. **5 Skill chuẩn mở (`.agents/skills/`)**:
    - **2 skill học thuật**: viết/dịch/trích dẫn/trình bày & quy trình nghiên cứu/công bố/phản biện/bảo vệ/AI.
    - **1 skill kỹ thuật** (`ky-thuat-thiet-ke-kiem-chung`): Foundational Thinking, Statecharts & Invariant Verification cho task rủi ro cao (`-Rigour high`), lấy cảm hứng từ [`backnotprop/pstack`](https://github.com/backnotprop/pstack).
-   - **1 skill vận hành SLP** (`slp-handoff`): bàn giao ngữ cảnh giữa các session — khi nào cần handoff, lưu context ở đâu (git/SHA, Knowns, inbox), khuôn file bàn giao và checklist khôi phục cho session mới. `slp run` tự trỏ skill này trong prompt của agent mới cho mọi provider.
+   - **2 skill vận hành SLP**: `slp-cai-hub` (agent tự cài / cập nhật toolkit vào một hub đã có) và `slp-handoff`: bàn giao ngữ cảnh giữa các session — khi nào cần handoff, lưu context ở đâu (git/SHA, Knowns, inbox), khuôn file bàn giao và checklist khôi phục cho session mới. `slp run` tự trỏ skill này trong prompt của agent mới cho mọi provider.
 3. **Cầu nối sự kiện miễn phí (`bridge/`)**: Bộ khung **Cloudflare Worker + D1 SQLite ($0 Free Tier)** + **Paseo plugin (`agent.turn.after`)** để bắn kết quả đã ký HMAC về đúng Bot (Grok Bot / Telegram / Slack…) theo `task_id` mà không cần polling — xem [`bridge/README.md`](bridge/README.md).
 
 ---
@@ -155,9 +155,9 @@ Quy tắc vận hành chính (chi tiết ở [`docs/slp/README.md`](docs/slp/REA
 
 ---
 
-## Phần 2: Bộ 4 Skill chuẩn mở đa nền tảng (`.agents/skills/`)
+## Phần 2: Bộ 5 Skill chuẩn mở đa nền tảng (`.agents/skills/`)
 
-Toàn bộ hướng dẫn được tinh gọn thành **4 skill chuẩn mở** theo đặc tả [Agent Skills](https://agentskills.io/specification) (giữ đầy đủ tài liệu chuyên sâu trong `references/` để agent chỉ nạp đúng file cần thiết, không phình context):
+Toàn bộ hướng dẫn được tinh gọn thành **5 skill chuẩn mở** theo đặc tả [Agent Skills](https://agentskills.io/specification) (giữ đầy đủ tài liệu chuyên sâu trong `references/` để agent chỉ nạp đúng file cần thiết, không phình context):
 
 | Skill | Phạm vi |
 |---|---|
@@ -165,6 +165,7 @@ Toàn bộ hướng dẫn được tinh gọn thành **4 skill chuẩn mở** th
 | **[`hoc-thuat-nghien-cuu`](.agents/skills/hoc-thuat-nghien-cuu/SKILL.md)** | Tìm & kiểm nguồn (chống trích dẫn AI bịa, tạp chí săn mồi/bài rút lại, đạo văn), tổng quan tài liệu & SLR (PRISMA 2020, Kitchenham, khoảng trống nghiên cứu), đề cương nghiên cứu & thuyết minh đề tài, báo cáo thực nghiệm/thống kê/LLM-as-a-judge & chuẩn báo cáo, viết/nộp/trả lời phản biện bài báo khoa học, viết nhận xét phản biện (COPE), bảo vệ luận văn/đề án & slide, sử dụng & khai báo AI tạo sinh đúng quy định. |
 | **[`ky-thuat-thiet-ke-kiem-chung`](.agents/skills/ky-thuat-thiet-ke-kiem-chung/SKILL.md)** | Kỹ thuật thiết kế & kiểm chứng cho task rủi ro cao (`-Rigour high` / `--rigour high`): **Foundational Thinking** (chốt cấu trúc dữ liệu, ownership, invariants trước khi code), **Statecharts** (thay cờ boolean rời rạc bằng máy trạng thái rõ ràng), **Invariants & Verification** (types → assertions → property tests → model checking, phản ví dụ counterexample). Lấy cảm hứng từ [`backnotprop/pstack`](https://github.com/backnotprop/pstack) (có thể cài thêm trọn bộ TLA+ gốc bằng `npx skills add backnotprop/pstack`). |
 | **[`slp-handoff`](.agents/skills/slp-handoff/SKILL.md)** | Bàn giao ngữ cảnh giữa các session agent: khi nào cần handoff (thay Lead/Peer, khôi phục sau error/compaction, đổi provider, dừng giữa task, kết thúc batch) và khi nào không; context lưu ở đâu (git/SHA, Knowns — kèm cách cài `npm i -g knowns` và fallback khi không có Knowns); khuôn file `handoff-<agent>-<timestamp>.md`; quy trình người đi/người đến; quy tắc riêng cho Lead/Peer/Supervisor. |
+| **[`slp-cai-hub`](.agents/skills/slp-cai-hub/SKILL.md)** | Cài / cập nhật toolkit vào một hub điều phối đã có: kiểm kê bản fork cũ, git submodule + wrapper, `hub.json`, đăng ký Supervisor, MCP + sổ đăng ký Itsaplan, watchdog, kiểm chứng; không gắn cứng model hay đường dẫn, không phá agent đang chạy. |
 
 ### Cài skill cho từng công cụ (Windows & macOS / Linux)
 - **Antigravity (`agy`) / OpenAI Codex / OpenCode / Cursor / GitHub Copilot**:
@@ -213,15 +214,7 @@ Nếu bạn để bản chạy của bộ công cụ nằm chung trong kho đi�
   - `.knowns/` (nếu kho điều phối có Knowns riêng)
 
 ### Cách 3: Dán 1 prompt để AI Agent tự cài / tự cập nhật cho bạn
-Mở bất kỳ AI agent nào (Antigravity `agy`, Claude Code, Codex, OpenCode…) tại thư mục kho điều phối của bạn và dán:
-
-```text
-Hãy đọc README.md của repo slp-toolkit tại <đường-dẫn-hoặc-URL-slp-toolkit> để cài đặt (hoặc cập nhật) bộ công cụ SLP và bộ 4 skill vào máy / kho điều phối này:
-1. Chỉ đồng bộ các file bộ công cụ (slp.ps1, slp.sh, slp/roles/, slp/templates/, docs/slp/) và cài 4 skill từ .agents/skills/ cho các công cụ AI đang có trên máy.
-2. Tuyệt đối KHÔNG ghi đè dữ liệu riêng (projects.json, config.json, projects/*, inbox/, .knowns/, bridge.json).
-3. Chạy `slp providers` để kiểm tra các provider đang bật trên Paseo, rồi hỏi tôi chọn provider/model mặc định cho Lead, Peer, Supervisor (và inboxMode home/local nếu dùng Codex) để lưu bằng `slp use`.
-4. Hỏi tôi có cần dựng thêm Cloudflare Worker Event-Bridge (bridge/) không; nếu có thì chép sang thư mục riêng ngoài repo công khai và hướng dẫn deploy Free Tier.
-```
+Mở bất kỳ AI agent nào (Antigravity `agy`, Claude Code, Codex, OpenCode…) tại thư mục kho điều phối của bạn và dán prompt ngắn. Prompt và các bước ở [`docs/slp/cai-vao-hub.md`](docs/slp/cai-vao-hub.md) (agent làm theo skill `slp-cai-hub`): thêm toolkit làm git submodule, wrapper không đường dẫn cứng, model mặc định theo session gọi, không ghi đè dữ liệu riêng (`projects.json`, `projects/*`, `.knowns/`…), không đụng agent đang chạy.
 
 ---
 
@@ -232,6 +225,7 @@ Hãy đọc README.md của repo slp-toolkit tại <đường-dẫn-hoặc-URL-s
   hoc-thuat-nghien-cuu/          Skill 2: tìm nguồn, tổng quan, đề cương, kết quả, bài báo, phản biện, bảo vệ, AI (+ references/)
   ky-thuat-thiet-ke-kiem-chung/  Skill 3: Foundational Thinking, Statecharts & Invariants (+ references/)
   slp-handoff/                   Skill 4: bàn giao ngữ cảnh giữa các session (slp run tự trỏ vào prompt agent mới)
+  slp-cai-hub/                   Skill 5: agent tự cài / cập nhật toolkit vào một hub đã có
 slp.ps1                          CLI điều phối SLP cho Windows (PowerShell 5.1+) và pwsh đa nền tảng
 slp.sh                           CLI điều phối SLP cho macOS & Linux (bash 3.2+, dùng python3 hoặc node)
 slp/roles/                       lead.md, peer.md, supervisor.md (tiếng Anh, dùng chung mọi provider)

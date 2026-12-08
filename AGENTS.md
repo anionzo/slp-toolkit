@@ -3,11 +3,12 @@
 Kho `slp-toolkit` là bộ khuôn công khai, dùng được trên **Windows, macOS và Linux** với nhiều AI coding agent (Antigravity `agy`, Claude Code, OpenAI Codex, OpenCode, Pi, Grok, Cursor, GitHub Copilot…):
 
 1. **Bộ công cụ SLP (Supervisor – Lead – Peer)** trên Paseo (`slp.ps1` cho Windows/pwsh, `slp.sh` cho macOS/Linux, `slp/roles/`, `slp/templates/`).
-2. **4 Skill chuẩn mở đa nền tảng** tại `.agents/skills/`:
+2. **5 Skill chuẩn mở đa nền tảng** tại `.agents/skills/`:
    - `hoc-thuat-viet-trinh-bay`: văn phong, dịch thuật, trích dẫn, trình bày Word/LaTeX.
    - `hoc-thuat-nghien-cuu`: tìm & kiểm nguồn, tổng quan/SLR, đề cương, thực nghiệm, bài báo, phản biện, bảo vệ, đạo đức AI.
    - `ky-thuat-thiet-ke-kiem-chung`: Foundational Thinking, Statecharts & Invariant Verification cho task kỹ thuật `Rigour: high` (lấy cảm hứng từ `backnotprop/pstack`).
    - `slp-handoff`: bàn giao ngữ cảnh giữa các session — khi nào handoff, context lưu ở đâu, khuôn file và checklist khôi phục. `slp run` tự trỏ skill này trong prompt agent mới.
+   - `slp-cai-hub`: cài / cập nhật toolkit vào một hub đã có (Supervision…) không gắn cứng model hay đường dẫn, không phá agent đang chạy.
 
 ## Quy tắc cốt lõi khi vận hành SLP (Lead / Nhạc trưởng)
 - **Model mặc định = theo session gọi**: không ai cấu hình thì `slp run` dùng provider/model/thinking của chính session Supervisor/Lead đang gọi; không ghi cứng model vào bài giao việc hay script. Cài vào hub đã có: dán prompt trong `docs/slp/cai-vao-hub.md` cho agent tự cài.
