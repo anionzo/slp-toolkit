@@ -1,6 +1,6 @@
 # Cầu nối Itsaplan ↔ SLP (cloud giao việc, Paseo chạy ở máy)
 
-Trạng thái: **thiết kế, chưa có code**. Phiên bản 3.1, 2026-12-03 (sửa theo hai vòng review độc lập của Grok 4.7, báo cáo `review-itsaplan-bridge` và `review-itsaplan-bridge-r2` trong inbox SLP của project `slp-toolkit`; 3.1 vá ba chỗ còn hở của v3: `git pull` lỗi, dừng phiên CHỜ, `canceled` ở mọi trạng thái). Ghi chép nghiên cứu, quyết định đã chốt và việc tiếp theo: [`itsaplan-notes.md`](itsaplan-notes.md).
+Trạng thái: **thiết kế, chưa có code**. Phiên bản 3.1, 2026-12-03 (sửa theo hai vòng review độc lập của Grok 4.7, báo cáo `review-itsaplan-bridge` và `review-itsaplan-bridge-r2` trong inbox SLP của project `slp-toolkit`; 3.1 vá ba chỗ còn hở của v3: `git pull` lỗi, dừng phiên CHỜ, `canceled` ở mọi trạng thái). Ghi chép nghiên cứu, quyết định đã chốt và việc tiếp theo: [`itsaplan-notes.md`](itsaplan-notes.md). Hướng dẫn vận hành lệnh `slp-cloud supervise`: [`supervise-dispatch.md`](supervise-dispatch.md).
 
 ## 1. Mục tiêu và phạm vi
 

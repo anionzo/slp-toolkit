@@ -131,6 +131,7 @@ Handoff **không** phải nghi thức cho mọi Peer xong việc — báo cáo 6
 - **Dòng dõi máy đọc được:** mỗi `run` / `session add` / `session set` ghi thêm một dòng JSON vào `projects/<tên>/sessions.jsonl` (`event` = `created`/`registered`/`status`, `agentId`, `parentId` = session đã gọi `slp run`, `by`, role, provider/model, task, report, `hubId`, `host`). Đủ để dựng lại "session nào tạo agent nào" kể cả khi Paseo đã xóa agent.
 - **Danh tính hub:** `slp hub register [-Name <tên>]` ghi `<SLP_HOME>/hub.json` (hubId, máy, OS, đường dẫn, toolkit remote/commit, ai cài, lúc nào, danh sách project); `slp hub` xem lại. Chạy ngay sau khi cài toolkit vào một hub và mỗi lần cập nhật toolkit.
 - **Đẩy lên sổ đăng ký Itsaplan** (Workspace → team → Settings → SLP): tạo `<SLP_HOME>/cloud.json` `{ "url": "https://<instance>", "teamId": <id>, "registryKeyEnv": "ITSAPLAN_API_KEY", "sendPaths": true }` (không chứa key), đặt key vào biến môi trường đó (key cần quyền `slp_registry: edit`). `slp watch -Nudge` theo lịch sẽ tự chạy `node bridge/itsaplan/slp-cloud.mjs sync --once`; chạy tay cũng được, `... status` xem con trỏ / lỗi / dead-letter (`<SLP_HOME>/cloud/`). Dòng bị API từ chối vào `cloud/dead-letter.jsonl`, lỗi mạng/401/403/5xx giữ nguyên con trỏ để lần sau gửi lại.
+- **Mở phiên SLP khi issue vào cột Itsaplan:** cài external agent, runner và `status` schedule theo [`supervise-dispatch.md`](supervise-dispatch.md).
 
 ## 5d. Watchdog không tốn token (`slp watch`)
 
