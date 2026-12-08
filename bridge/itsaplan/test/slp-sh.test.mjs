@@ -86,9 +86,15 @@ test("slp.sh hub register writes, preserves and falls back for paseoServerId", (
   hub = JSON.parse(fs.readFileSync(hubFile, "utf8"));
   assert.equal(hub.paseoServerId, "srv_mock");
 
+  fs.mkdirSync(path.join(f.userHome, ".paseo"), { recursive: true });
+  fs.writeFileSync(path.join(f.userHome, ".paseo", "server-id"), "  \n\t");
+  r = runSlp(f, ["hub", "register", "--name", "testhub"], missing);
+  assert.equal(r.status, 0, r.stderr);
+  hub = JSON.parse(fs.readFileSync(hubFile, "utf8"));
+  assert.equal(hub.paseoServerId, "srv_mock");
+
   delete hub.paseoServerId;
   fs.writeFileSync(hubFile, JSON.stringify(hub, null, 2) + "\n");
-  fs.mkdirSync(path.join(f.userHome, ".paseo"), { recursive: true });
   fs.writeFileSync(path.join(f.userHome, ".paseo", "server-id"), "srv_file\n");
   r = runSlp(f, ["hub", "register", "--name", "testhub"], missing);
   assert.equal(r.status, 0, r.stderr);
@@ -125,6 +131,10 @@ test("slp.sh run accepts --issue-key in help, dry-run text and dry-run JSON", ()
   const empty = runSlp(f, ["run", "demo", "test", "--issue-key"]);
   assert.notEqual(empty.status, 0);
   assert.match(empty.stderr, /--issue-key/);
+
+  const blank = runSlp(f, ["run", "demo", "test", "--issue-key", "   "]);
+  assert.notEqual(blank.status, 0);
+  assert.match(blank.stderr, /khoảng trắng/);
 });
 
 test("slp.sh run writes workspaceId and issueKey only when present on created events", () => {

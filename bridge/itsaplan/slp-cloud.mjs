@@ -98,7 +98,7 @@ export function prepareEvent(line, hubId, sendPaths, multiProjectSupervisors = n
   if (!EVENT_KINDS.has(ev.event)) return { reason: `unknown event ${ev.event}` };
   if (ev.hubId && ev.hubId !== hubId) return { reason: "hubId differs from hub.json" };
   // One registry row cannot represent every project ledger of a hub-wide supervisor; an empty project avoids picking the last one.
-  if (ev.role === "supervisor" && multiProjectSupervisors.has(ev.agentId)) ev.project = "";
+  if (multiProjectSupervisors.has(ev.agentId)) ev.project = "";
   return { event: ev };
 }
 

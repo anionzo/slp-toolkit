@@ -99,5 +99,9 @@ test("slp-cloud sync", async (t) => {
     assert.equal(multi.length, 2);
     assert.deepEqual(multi.map((e) => e.project), ["", ""]);
     assert.equal(events.find((e) => e.agentId === "sup2").project, "demo");
+
+    fs.appendFileSync(other, line({ agentId: "sup1", event: "status", status: "idle", project: "other" }) + "\n");
+    await sync(cfg);
+    assert.equal(seen.batches.at(-1).find((e) => e.agentId === "sup1").project, "");
   });
 });
