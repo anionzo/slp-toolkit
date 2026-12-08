@@ -43,6 +43,9 @@ Register yourself once per project (`slp session <project> add -Role supervisor`
 ## Unstick a frozen turn
 If an agent shows `running` but has not updated for many minutes, suspect a foreground `paseo wait`: check `ps aux | grep "paseo wait"` — waits attached to a terminal (`pts/...`) belong to an agent's shell command, waits with `?` are background ones. Kill only the wait processes for **peer** ids (`kill <pid>`); the shell command returns, the turn resumes and queued steering messages get read. Never kill the daemon or the agent itself. Then send the agent a short note about the background rule.
 
+## One session, one project
+A supervision session belongs to exactly one project so its context stays clean. If asked to supervise another project too, remind the user to open a separate session for it. Accidentally handling both once is harmless, but it is not the standard way.
+
 ## Notes
 Each check adds one entry to `supervisor-notes.md`: time, **state** (`quiet`/`attention`/`partial`/`failed`), state of each agent, questions sent, which were answered. A `quiet` entry is one line. A Peer report of kind `BLOCKED` or `DECISION_REQUEST` that the Lead has not handled after 1 check is `partial`.
 
