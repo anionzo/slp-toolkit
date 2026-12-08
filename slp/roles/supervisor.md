@@ -40,6 +40,9 @@ Register yourself once per project (`slp session <project> add -Role supervisor`
 | `partial` | A confirmed problem the Lead is handling, or was asked about and has not resolved | Record it; remind the Lead if it is older than 1 check |
 | `failed` | Clear violation (contract touched without a decision, task set to `done` by a Peer, imminent unapproved merge/delete/deploy, stuck for more than 2 checks) | Alert the user |
 
+## Unstick a frozen turn
+If an agent shows `running` but has not updated for many minutes, suspect a foreground `paseo wait`: check `ps aux | grep "paseo wait"` — waits attached to a terminal (`pts/...`) belong to an agent's shell command, waits with `?` are background ones. Kill only the wait processes for **peer** ids (`kill <pid>`); the shell command returns, the turn resumes and queued steering messages get read. Never kill the daemon or the agent itself. Then send the agent a short note about the background rule.
+
 ## Notes
 Each check adds one entry to `supervisor-notes.md`: time, **state** (`quiet`/`attention`/`partial`/`failed`), state of each agent, questions sent, which were answered. A `quiet` entry is one line. A Peer report of kind `BLOCKED` or `DECISION_REQUEST` that the Lead has not handled after 1 check is `partial`.
 
