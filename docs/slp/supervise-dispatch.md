@@ -13,7 +13,7 @@
 
 1. Tạo một role, ví dụ `SLP dispatch`.
 2. Cho role quyền `work_items` `read` và `edit`. Quyền `edit` cần để đăng comment.
-3. Cho role quyền `slp_registry` `read` và `edit`.
+3. Cho role quyền `slp_registry` `read`; chỉ thêm `edit` nếu cùng key cũng chạy `slp-cloud sync`.
 4. Không cho quyền `delete` trên tài nguyên nào. Không cho `danger_zone`.
 5. Tạo external agent, ví dụ `slp-supervise-<máy>`, trong team vận hành.
 6. Đặt `delegationDelaySec = 0` cho agent. Giá trị mặc định là 120 giây.

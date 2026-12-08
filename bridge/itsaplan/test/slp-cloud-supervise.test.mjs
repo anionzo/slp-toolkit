@@ -11,13 +11,13 @@ import { fileURLToPath } from "node:url";
 const KEY = "supervise-secret-key";
 const CLOUD = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "slp-cloud.mjs");
 
-function makeHome({ projects = {}, projectMap = {}, teamId = 4 } = {}) {
+function makeHome({ projects = {}, projectMap = {}, teamId = 4, keyEnv = "ITSAPLAN_API_KEY" } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-supervise-"));
   fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify(projects));
   fs.writeFileSync(path.join(home, "cloud.json"), JSON.stringify({
     url: "http://unused.invalid",
     teamId,
-    registryKeyEnv: "ITSAPLAN_API_KEY",
+    registryKeyEnv: keyEnv,
     projectMap,
   }));
   fs.writeFileSync(path.join(home, "hub.json"), JSON.stringify({ hubId: "hub-test", host: "test-hub" }));
@@ -28,8 +28,14 @@ function writeMockSlp(home) {
   const script = path.join(home, "mock-slp.sh");
   fs.writeFileSync(script, `#!/bin/sh
 printf '%s\n' "$@" > "$SLP_HOME/slp-args.txt"
+printf '%s' "\${ITSAPLAN_CRED-absent}" > "$SLP_HOME/custom-key-env.txt"
 if [ "$MOCK_SLP_FAIL" = "1" ]; then
   echo "mock failure token ${KEY}" >&2
+  exit 7
+fi
+if [ "$MOCK_SLP_FAIL" = "stdout" ]; then
+  printf '\\n' >&2
+  echo "real stdout failure"
   exit 7
 fi
 printf '{"agentId":"agent-test","name":"peer-test"}\\n'
@@ -63,6 +69,11 @@ function startApi(t, scenario = {}) {
       if (req.headers["x-api-key"] !== KEY) return json(401, { error: "no key" });
       if (req.method === "GET" && url.pathname === "/issues/123") return json(200, issue);
       if (req.method === "GET" && url.pathname === "/projects/ITSAP") {
+        if (scenario.projectInvalid) {
+          res.writeHead(200, { "content-type": "text/html" });
+          res.end("<html>not json</html>");
+          return;
+        }
         return json(200, { project: { id: "project-id", key: "ITSAP", teamId: 4 }, labels });
       }
       if (req.method === "GET" && url.pathname === "/issues/123/feed") {
@@ -74,7 +85,14 @@ function startApi(t, scenario = {}) {
       }
       if (req.method === "GET" && url.pathname === "/teams/4/slp/sessions") {
         if (scenario.sessionsStatus && scenario.sessionsStatus !== 200) return json(scenario.sessionsStatus, { error: "registry down" });
-        return json(200, { items: sessions });
+        if (scenario.sessionsInvalid) {
+          res.writeHead(200, { "content-type": "text/html" });
+          res.end("<html>not json</html>");
+          return;
+        }
+        const state = url.searchParams.get("state");
+        const filtered = state ? sessions.filter((item) => item.state === state) : sessions;
+        return json(200, { items: filtered, total: filtered.length });
       }
       if (req.method === "POST" && url.pathname === "/issues/123/comments") {
         seen.comments.push(JSON.parse(body));
@@ -91,19 +109,20 @@ function startApi(t, scenario = {}) {
   });
 }
 
-function runSupervise({ home, port, script, input = "Task from stdin", env = {} }) {
+function runSupervise({ home, port, script, input = "Task from stdin", env = {}, keyEnv = "ITSAPLAN_API_KEY" }) {
   return new Promise((resolve, reject) => {
+    const childEnv = {
+      PATH: process.env.PATH,
+      LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH || "",
+      SLP_HOME: home,
+      ITSAPLAN_ISSUE_ID: "123",
+      ITSAPLAN_ISSUE: "ITSAP-14",
+      ITSAPLAN_URL: `http://127.0.0.1:${port}`,
+      [keyEnv]: KEY,
+      ...env,
+    };
     const child = spawn(process.execPath, [CLOUD, "supervise", "--json", "--slp-sh", script], {
-      env: {
-        PATH: process.env.PATH,
-        LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH || "",
-        SLP_HOME: home,
-        ITSAPLAN_ISSUE_ID: "123",
-        ITSAPLAN_ISSUE: "ITSAP-14",
-        ITSAPLAN_URL: `http://127.0.0.1:${port}`,
-        ITSAPLAN_API_KEY: KEY,
-        ...env,
-      },
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -304,4 +323,83 @@ test("supervise rejects traversal project names from labels and title prefixes",
     assert.equal(fs.existsSync(path.join(home, "evil")), false);
     assert.equal(fs.existsSync(path.join(home, "slp-args.txt")), false);
   }
+});
+
+test("supervise fails closed when the session registry returns HTTP 200 non-JSON", async (t) => {
+  const home = makeHome({ projects: { "map-project": "/repo/map" }, projectMap: { ITSAP: "map-project" } });
+  cleanupHome(t, home);
+  const script = writeMockSlp(home);
+  const api = await startApi(t, { sessionsInvalid: true });
+  const result = await runSupervise({ home, port: api.port, script });
+  assert.notEqual(result.code, 0);
+  assert.equal(result.json.state, "api-error");
+  assert.match(result.json.error, /invalid JSON object/);
+  assert.equal(fs.existsSync(path.join(home, "slp-args.txt")), false);
+});
+
+test("supervise fails closed when the project lookup returns HTTP 200 non-JSON", async (t) => {
+  const home = makeHome({ projects: { "title-project": "/repo/title" } });
+  cleanupHome(t, home);
+  const script = writeMockSlp(home);
+  const api = await startApi(t, { projectInvalid: true });
+  const result = await runSupervise({ home, port: api.port, script });
+  assert.notEqual(result.code, 0);
+  assert.equal(result.json.state, "api-error");
+  assert.match(result.json.error, /GET project: invalid JSON object/);
+  assert.equal(fs.existsSync(path.join(home, "slp-args.txt")), false);
+});
+
+test("supervise state-filtered session queries find idle beyond archived history", async (t) => {
+  const home = makeHome({ projects: { "map-project": "/repo/map" }, projectMap: { ITSAP: "map-project" } });
+  cleanupHome(t, home);
+  const script = writeMockSlp(home);
+  const sessions = [
+    ...Array.from({ length: 100 }, (_, index) => ({ state: "archived", agentId: `old-${index}` })),
+    { state: "idle", agentId: "agent-active" },
+  ];
+  const api = await startApi(t, { sessions });
+  const result = await runSupervise({ home, port: api.port, script });
+  assert.equal(result.code, 0);
+  assert.equal(result.json.state, "existing-session");
+  assert.equal(result.json.agentId, "agent-active");
+  assert.equal(fs.existsSync(path.join(home, "slp-args.txt")), false);
+  const sessionPaths = api.seen.paths.filter((entry) => entry.startsWith("GET /teams/4/slp/sessions"));
+  assert.equal(sessionPaths.some((entry) => entry.includes("state=running")), true);
+  assert.equal(sessionPaths.some((entry) => entry.includes("state=idle")), true);
+});
+
+test("supervise redacts an unregistered project in JSON and strips a custom key env from slp.sh", async (t) => {
+  {
+    const home = makeHome({ projects: { demo: "/repo/demo" }, projectMap: { ITSAP: KEY } });
+    cleanupHome(t, home);
+    const script = writeMockSlp(home);
+    const api = await startApi(t);
+    const result = await runSupervise({ home, port: api.port, script });
+    assert.equal(result.code, 0);
+    assert.equal(result.json.state, "unregistered-project");
+    assert.equal(result.json.project, "[redacted]");
+    assert.equal(result.stdout.includes(KEY), false);
+  }
+  {
+    const home = makeHome({ projects: { "map-project": "/repo/map" }, projectMap: { ITSAP: "map-project" }, keyEnv: "ITSAPLAN_CRED" });
+    cleanupHome(t, home);
+    const script = writeMockSlp(home);
+    const api = await startApi(t);
+    const result = await runSupervise({ home, port: api.port, script, keyEnv: "ITSAPLAN_CRED" });
+    assert.equal(result.code, 0);
+    assert.equal(result.json.state, "dispatched");
+    assert.equal(fs.readFileSync(path.join(home, "custom-key-env.txt"), "utf8"), "absent");
+  }
+});
+
+test("supervise uses stdout when a failing slp.sh writes only whitespace to stderr", async (t) => {
+  const home = makeHome({ projects: { "map-project": "/repo/map" }, projectMap: { ITSAP: "map-project" } });
+  cleanupHome(t, home);
+  const script = writeMockSlp(home);
+  const api = await startApi(t);
+  const result = await runSupervise({ home, port: api.port, script, env: { MOCK_SLP_FAIL: "stdout" } });
+  assert.equal(result.code, 7);
+  assert.equal(result.json.state, "dispatch-failed");
+  assert.match(api.seen.comments[0].body, /real stdout failure/);
+  assert.doesNotMatch(api.seen.comments[0].body, /unknown error/);
 });

@@ -528,20 +528,21 @@ function slpSpawnSpec(script, args) {
   return { command: "powershell.exe", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, ...mapped] };
 }
 
-function slpChildEnv(env, home) {
+function slpChildEnv(env, home, keyEnv = "") {
   const childEnv = { ...env, SLP_HOME: home };
+  if (keyEnv) delete childEnv[keyEnv];
   for (const name of Object.keys(childEnv)) {
     if (/(?:key|token|secret|password)/i.test(name)) delete childEnv[name];
   }
   return childEnv;
 }
 
-function runSlpScript(script, args, home, env) {
+function runSlpScript(script, args, home, env, keyEnv = "") {
   return new Promise((resolve) => {
     const spec = slpSpawnSpec(script, args);
     let child;
     try {
-      child = spawn(spec.command, spec.args, { env: slpChildEnv(env, home), stdio: ["ignore", "pipe", "pipe"] });
+      child = spawn(spec.command, spec.args, { env: slpChildEnv(env, home, keyEnv), stdio: ["ignore", "pipe", "pipe"] });
     } catch (err) {
       resolve({ code: 1, stdout: "", stderr: "", error: err instanceof Error ? err.message : String(err) });
       return;
@@ -587,6 +588,22 @@ async function postSuperviseComment(cfg, issueId, text, secrets) {
   return call(cfg, "POST", `/issues/${encodeURIComponent(issueId)}/comments`, { body });
 }
 
+function validJsonObject(data) {
+  return data && typeof data === "object" && !Array.isArray(data);
+}
+
+async function findActiveSession(cfg, teamId, issueId, secrets) {
+  for (const state of ACTIVE_SESSION_STATES) {
+    const query = `issueId=${encodeURIComponent(issueId)}&state=${encodeURIComponent(state)}&page=1&pageSize=100`;
+    const res = await call(cfg, "GET", `/teams/${encodeURIComponent(teamId)}/slp/sessions?${query}`);
+    if (!res.ok) return { error: `GET slp sessions (${state}): HTTP ${res.status} ${oneLineSecrets(res.error, secrets, 500)}` };
+    if (!validJsonObject(res.data) || !Array.isArray(res.data.items)) return { error: `GET slp sessions (${state}): invalid JSON object` };
+    const active = res.data.items.find((item) => ACTIVE_SESSION_STATES.has(String(item?.state || "")));
+    if (active) return { active };
+  }
+  return {};
+}
+
 function superviseFailure(state, error, exitCode = 1, extra = {}) {
   return { state, exitCode, error, ...extra };
 }
@@ -618,7 +635,8 @@ export async function supervise(input = "", options = {}) {
   if ((!mappedProject && hasLabels) || !cfg.teamId) {
     const projectRes = await call(cfg, "GET", `/projects/${encodeURIComponent(projectKey)}`);
     if (!projectRes.ok) return superviseFailure("api-error", `GET project: HTTP ${projectRes.status} ${oneLineSecrets(projectRes.error, secrets, 500)}`);
-    projectPayload = projectRes.data && typeof projectRes.data === "object" && !Array.isArray(projectRes.data) ? projectRes.data : {};
+    if (!validJsonObject(projectRes.data)) return superviseFailure("api-error", "GET project: invalid JSON object");
+    projectPayload = projectRes.data;
   }
   const feedRes = await call(cfg, "GET", `/issues/${encodeURIComponent(issueId)}/feed?limit=5&filter=comments`);
   const comments = feedRes.ok ? recentComments(feedRes.data) : [];
@@ -643,15 +661,14 @@ export async function supervise(input = "", options = {}) {
       : `project ${shownName} chưa đăng ký trong projects.json của hub ${hubHost}`;
     const posted = await postSuperviseComment(cfg, issueId, `Không mở phiên SLP cho ${issueKey}: ${reason}.`, secrets);
     if (!posted.ok) return superviseFailure("comment-error", `POST comment: HTTP ${posted.status} ${oneLineSecrets(posted.error, secrets, 500)}`);
-    return { state: "unregistered-project", exitCode: 0, issueKey, project: valid.unsafe ? "" : resolved.name, source: resolved.source, reason, commentPosted: true };
+    return { state: "unregistered-project", exitCode: 0, issueKey, project: valid.unsafe ? "" : shownName, source: resolved.source, reason, commentPosted: true };
   }
 
   const teamId = cfg.teamId || String(projectPayload.project?.teamId || "");
   if (!teamId) return superviseFailure("input-error", "missing teamId (cloud.json, SLP_CLOUD_TEAM_ID or project.teamId)", 2);
-  const sessionsRes = await call(cfg, "GET", `/teams/${encodeURIComponent(teamId)}/slp/sessions?issueId=${encodeURIComponent(issueId)}&pageSize=100`);
-  if (!sessionsRes.ok) return superviseFailure("api-error", `GET slp sessions: HTTP ${sessionsRes.status} ${oneLineSecrets(sessionsRes.error, secrets, 500)}`);
-  const sessions = Array.isArray(sessionsRes.data?.items) ? sessionsRes.data.items : [];
-  const active = sessions.find((item) => ACTIVE_SESSION_STATES.has(String(item?.state || "")));
+  const activeResult = await findActiveSession(cfg, teamId, issueId, secrets);
+  if (activeResult.error) return superviseFailure("api-error", activeResult.error);
+  const active = activeResult.active;
   if (active) {
     const agentId = nonEmpty(active.agentId) || nonEmpty(active.agent_id);
     return { state: "existing-session", exitCode: 0, issueKey, project: resolved.name, source: resolved.source, agentId, file: "" };
@@ -667,9 +684,9 @@ export async function supervise(input = "", options = {}) {
 
   const script = resolveSlpScript(home, options.slpSh || "", env);
   const args = ["run", resolved.name, file, "--issue-key", issueKey, "--json"];
-  const run = await runSlpScript(script, args, home, env);
+  const run = await runSlpScript(script, args, home, env, cfg.keyEnv);
   if (run.code !== 0) {
-    const detail = oneLineSecrets(run.stderr || run.stdout || run.error || "unknown error", secrets, 1000) || "unknown error";
+    const detail = oneLineSecrets(nonEmpty(run.stderr) || nonEmpty(run.stdout) || nonEmpty(run.error) || "unknown error", secrets, 1000) || "unknown error";
     const posted = await postSuperviseComment(cfg, issueId, `Không mở được phiên SLP cho ${issueKey}: slp.sh run kết thúc mã ${run.code}. Lỗi: ${detail}`, secrets);
     return superviseFailure("dispatch-failed", detail, run.code || 1, {
       issueKey,
