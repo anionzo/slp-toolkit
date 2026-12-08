@@ -176,7 +176,14 @@ function Read-JsonMap([string]$path) {
   if (Test-Path $path) {
     $raw = Get-Content $path -Raw -Encoding utf8
     if ($raw -and $raw.Trim()) {
-      ($raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value }
+      $obj = $null
+      try { $obj = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $obj = $null }
+      if ($obj -is [System.Collections.IDictionary]) {
+        foreach ($k in $obj.Keys) { $h[[string]$k] = $obj[$k] }
+      }
+      elseif ($obj -is [pscustomobject]) {
+        foreach ($prop in $obj.PSObject.Properties) { $h[$prop.Name] = $prop.Value }
+      }
     }
   }
   return $h
@@ -185,7 +192,22 @@ function Read-JsonMap([string]$path) {
 function Write-JsonFile([string]$path, $obj) {
   $parent = Split-Path $path -Parent
   if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Force $parent | Out-Null }
-  [IO.File]::WriteAllText($path, ($obj | ConvertTo-Json -Depth 6), $Utf8NoBom)
+  $leaf = Split-Path $path -Leaf
+  $tmp = if ($parent) { Join-Path $parent ($leaf + ".$PID." + [guid]::NewGuid().ToString('N') + '.tmp') } else { $path + ".$PID." + [guid]::NewGuid().ToString('N') + '.tmp' }
+  try {
+    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Depth 6), $Utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+  }
+  finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+function Get-ObjProp($obj, [string]$name) {
+  if ($null -eq $obj) { return $null }
+  $prop = $obj.PSObject.Properties[$name]
+  if ($null -ne $prop) { return $prop.Value }
+  return $null
 }
 
 function Read-Config([string]$path) {
@@ -794,45 +816,70 @@ switch ($Cmd) {
     if ($LASTEXITCODE -ne 0 -or $idx -lt 0) { throw "Không đọc được danh sách agent từ Paseo: $raw" }
     $all = @($raw.Substring($idx) | ConvertFrom-Json | ForEach-Object { $_ })
     function To-Utc($v) { if ($v -is [datetime]) { return $v.ToUniversalTime() }; return [DateTimeOffset]::Parse([string]$v, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime }
-    $byId = @{}; foreach ($a in $all) { $byId[[string]$a.id] = $a }
+    $byId = @{}
+    foreach ($a in $all) {
+      $aid = [string](Get-ObjProp $a 'id')
+      if ($aid) { $byId[$aid] = $a }
+    }
     $now = [DateTime]::UtcNow
     $statePath = Join-Path $Data 'watch-state.json'
     $wstate = Read-JsonMap $statePath
+    $stateDirty = $false
     $found = 0; $sent = 0
     foreach ($p in $projs) {
       $agentsFile = Join-Path $Data "projects\$p\agents.md"
       $sups = @(if (Test-Path $agentsFile) { Get-NotifyTargets $agentsFile '' | Where-Object { $_.Role -eq 'supervisor' } })
-      $mine = @($all | Where-Object { $_.labels -and $_.labels.'slp-project' -eq $p -and (To-Utc $_.updatedAt) -gt $now.AddHours(-48) })
+      $mine = @($all | Where-Object {
+        $itemLabels = Get-ObjProp $_ 'labels'
+        $itemProject = Get-ObjProp $itemLabels 'slp-project'
+        $itemUpdated = Get-ObjProp $_ 'updatedAt'
+        $itemProject -eq $p -and $itemUpdated -and (To-Utc $itemUpdated) -gt $now.AddHours(-48)
+      })
       foreach ($a in $mine) {
-        $agentName = [string]$a.labels.'slp-name'
-        $upd = To-Utc $a.updatedAt
-        if ($a.archivedAt) { continue }
-        $report = if ($a.labels.'slp-report') { [string]$a.labels.'slp-report' } else { Join-Path $Data "projects\$p\inbox\$agentName-report.md" }
-        if (-not $agentName -or -not (Test-Path -LiteralPath $report)) { continue }
-        $rt = (Get-Item -LiteralPath $report).LastWriteTimeUtc
-        if ($rt -lt (To-Utc $a.createdAt)) { continue }
-        $kind = Read-ReportKind $report
-        if ($kind) {
-          $mtimeSec = [DateTimeOffset]::new($rt).ToUnixTimeSeconds()
-          $rkKey = "reportKind|$($a.id)|$mtimeSec|$kind"
-          if (-not $wstate.Contains($rkKey)) {
-            Add-ReportKindEvent $p $a $agentName $report $kind $now
-            $wstate[$rkKey] = $now.ToString('o')
-            Write-Host "[$p] REPORT $agentName`: $kind"
+        $labels = Get-ObjProp $a 'labels'
+        $agentName = [string](Get-ObjProp $labels 'slp-name')
+        $agentId = [string](Get-ObjProp $a 'id')
+        $agentStatus = [string](Get-ObjProp $a 'status')
+        $agentShortId = [string](Get-ObjProp $a 'shortId')
+        $upd = To-Utc (Get-ObjProp $a 'updatedAt')
+        $createdRaw = Get-ObjProp $a 'createdAt'
+        $createdUtc = if ($createdRaw) { To-Utc $createdRaw } else { $null }
+        $reportLabel = Get-ObjProp $labels 'slp-report'
+        $report = if ($reportLabel) { [string]$reportLabel } else { Join-Path $Data "projects\$p\inbox\$agentName-report.md" }
+        $reportExists = Test-Path -LiteralPath $report
+        $rt = $null
+        if ($reportExists) {
+          $rt = (Get-Item -LiteralPath $report).LastWriteTimeUtc
+          if ($createdUtc -and $rt -ge $createdUtc) {
+            $kind = Read-ReportKind $report
+            if ($kind) {
+              $mtimeSec = [DateTimeOffset]::new($rt).ToUnixTimeSeconds()
+              $rkKey = "reportKind|$agentId|$mtimeSec|$kind"
+              if (-not $wstate.Contains($rkKey)) {
+                Add-ReportKindEvent $p $a $agentName $report $kind $now
+                $wstate[$rkKey] = $now.ToString('o')
+                $stateDirty = $true
+                Write-Host "[$p] REPORT $agentName`: $kind"
+              }
+            }
           }
         }
-        if ($a.status -eq 'running') {
-          if (($now - $upd).TotalMinutes -gt 90) { Write-Host ("[{0}] {1} ({2}) đang chạy nhưng {3:N0} phút chưa cập nhật" -f $p, $agentName, $a.shortId, ($now - $upd).TotalMinutes) }
+        if ($agentStatus -eq 'running') {
+          if (($now - $upd).TotalMinutes -gt 90) { Write-Host ("[{0}] {1} ({2}) đang chạy nhưng {3:N0} phút chưa cập nhật" -f $p, $agentName, $agentShortId, ($now - $upd).TotalMinutes) }
           continue
         }
-        $parentId = [string]$a.labels.'paseo.parent-agent-id'
+        if ((Get-ObjProp $a 'archivedAt') -or -not $agentName -or -not $reportExists -or -not $createdUtc -or $rt -lt $createdUtc) { continue }
+        $parentId = [string](Get-ObjProp $labels 'paseo.parent-agent-id')
         $lead = if ($parentId) { $byId[$parentId] } else { $null }
-        if (-not $lead -or $lead.status -eq 'running' -or (To-Utc $lead.updatedAt) -ge $rt -or ($now - $rt).TotalMinutes -lt $Grace) { continue }
+        $leadStatus = [string](Get-ObjProp $lead 'status')
+        $leadUpdated = Get-ObjProp $lead 'updatedAt'
+        if (-not $lead -or $leadStatus -eq 'running' -or -not $leadUpdated -or (To-Utc $leadUpdated) -ge $rt -or ($now - $rt).TotalMinutes -lt $Grace) { continue }
+        $leadShortId = [string](Get-ObjProp $lead 'shortId')
         $found++
-        $msg = "[slp watch] $agentName ($($a.shortId), project $p) đã xong lượt lúc $($rt.ToLocalTime().ToString('dd/MM HH:mm')), report: $report - chưa thấy Lead xử lý. Đọc report và đi tiếp pipeline (nếu cần dừng thì ghi lý do vào handoff)."
-        Write-Host "[$p] CHỜ LEAD: $agentName ($($a.shortId)) xong $($rt.ToLocalTime().ToString('dd/MM HH:mm')), Lead $($lead.shortId) [$($lead.status)] hoạt động cuối $((To-Utc $lead.updatedAt).ToLocalTime().ToString('dd/MM HH:mm'))"
+        $msg = "[slp watch] $agentName ($agentShortId, project $p) đã xong lượt lúc $($rt.ToLocalTime().ToString('dd/MM HH:mm')), report: $report - chưa thấy Lead xử lý. Đọc report và đi tiếp pipeline (nếu cần dừng thì ghi lý do vào handoff)."
+        Write-Host "[$p] CHỜ LEAD: $agentName ($agentShortId) xong $($rt.ToLocalTime().ToString('dd/MM HH:mm')), Lead $leadShortId [$leadStatus] hoạt động cuối $((To-Utc $leadUpdated).ToLocalTime().ToString('dd/MM HH:mm'))"
         if (-not $Nudge) { continue }
-        $key = "$($a.id)|$($rt.Ticks)"
+        $key = "$agentId|$($rt.Ticks)"
         $prev = if ($wstate.Contains($key)) { ([string]$wstate[$key]).Split('|') } else { @() }
         $count = if ($prev.Count -eq 2) { [int]$prev[1] } else { 0 }
         if ($count -ge 3 -or ($count -gt 0 -and ($now - (To-Utc $prev[0])).TotalMinutes -lt 60)) { continue }
@@ -844,10 +891,12 @@ switch ($Cmd) {
           Write-Host "  -> đã nhắc $target (exit $LASTEXITCODE)"
         }
         Remove-Item -LiteralPath $msgFile -ErrorAction SilentlyContinue
-        $wstate[$key] = "$($now.ToString('o'))|$($count + 1)"; $sent++
+        $wstate[$key] = "$($now.ToString('o'))|$($count + 1)"
+        $stateDirty = $true
+        $sent++
       }
     }
-    Write-JsonFile $statePath $wstate
+    if ($stateDirty) { Write-JsonFile $statePath $wstate }
     Write-Host ("[{0}] watch: {1} agent chờ Lead, đã nhắc {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $found, $sent)
     # Hub có <SLP_HOME>/cloud.json thì cùng lịch đẩy hub.json + sessions.jsonl lên sổ đăng ký SLP của Itsaplan.
     $syncScript = Join-Path $Hub 'bridge\itsaplan\slp-cloud.mjs'

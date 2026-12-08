@@ -17,6 +17,7 @@ fs.mkdirSync(outbox, { recursive: true });
 const seen = { puts: 0, batches: [] };
 let failPosts = 0;
 let nextPostStatus = 0;
+let postPlan = [];
 const server = http.createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
@@ -27,6 +28,8 @@ const server = http.createServer((req, res) => {
       seen.puts += 1; res.writeHead(200); return res.end("{}");
     }
     if (req.method === "POST" && req.url === `/teams/4/slp/hubs/${HUB}/events`) {
+      const planned = postPlan.shift();
+      if (planned && planned.action !== "ok") { res.writeHead(planned.status, planned.headers || {}); return res.end(planned.body || ""); }
       if (failPosts > 0) { failPosts -= 1; res.writeHead(503); return res.end("down"); }
       if (nextPostStatus) { const status = nextPostStatus; nextPostStatus = 0; res.writeHead(status); return res.end("one-shot"); }
       seen.batches.push(data.events);
@@ -130,6 +133,57 @@ test("slp-cloud outbox sync and validation", async (t) => {
     const s2 = await sync(cfg);
     assert.equal(s2.error, null);
     assert.equal(fs.existsSync(file), false);
+  });
+
+  await t.test("HTTP 200 with a non-JSON or invalid acknowledgment keeps the outbox file", async () => {
+    writeOutbox("018-html-ack.json", outboxFile("018-html-ack.json", { agent_id: "a-html-ack" }));
+    postPlan.push({ action: "custom", status: 200, headers: { "content-type": "text/html" }, body: "<html>proxy login</html>" });
+    const s1 = await sync(cfg);
+    assert.match(s1.error, /HTTP 200 invalid acknowledgment/);
+    assert.equal(fs.existsSync(path.join(outbox, "018-html-ack.json")), true);
+    const s2 = await sync(cfg);
+    assert.equal(s2.error, null);
+    assert.equal(fs.existsSync(path.join(outbox, "018-html-ack.json")), false);
+
+    writeOutbox("018-empty-ack.json", outboxFile("018-empty-ack.json", { agent_id: "a-empty-ack" }));
+    postPlan.push({ action: "custom", status: 200, headers: { "content-type": "application/json" }, body: "{}" });
+    const s3 = await sync(cfg);
+    assert.match(s3.error, /HTTP 200 invalid acknowledgment/);
+    assert.equal(fs.existsSync(path.join(outbox, "018-empty-ack.json")), true);
+    const s4 = await sync(cfg);
+    assert.equal(s4.error, null);
+    assert.equal(fs.existsSync(path.join(outbox, "018-empty-ack.json")), false);
+  });
+
+  await t.test("the API key is redacted before the error body is truncated", async () => {
+    writeOutbox("019-redact.json", outboxFile("019-redact.json", { agent_id: "a-redact" }));
+    postPlan.push({ action: "custom", status: 500, body: `${"x".repeat(295)}${KEY}-suffix` });
+    const s1 = await sync(cfg);
+    assert.match(s1.error, /HTTP 500/);
+    assert.equal(s1.error.includes(KEY), false);
+    assert.equal(s1.error.includes(KEY.slice(0, 5)), false);
+    const statusFile = JSON.parse(fs.readFileSync(path.join(home, "cloud", "sync-status.json"), "utf8"));
+    assert.equal(statusFile.lastError.includes(KEY), false);
+    assert.equal(statusFile.lastError.includes(KEY.slice(0, 5)), false);
+    const s2 = await sync(cfg);
+    assert.equal(s2.error, null);
+    assert.equal(fs.existsSync(path.join(outbox, "019-redact.json")), false);
+  });
+
+  await t.test("205 outbox files are split into a 200-file batch and a 5-file retry batch", async () => {
+    for (let i = 1; i <= 205; i += 1) {
+      const id = String(i).padStart(3, "0");
+      writeOutbox(`050-batch-${id}.json`, outboxFile(`050-batch-${id}.json`, { agent_id: `a-batch-${id}` }));
+    }
+    postPlan.push({ action: "ok" }, { action: "custom", status: 500, body: "second batch down" });
+    const s = await sync(cfg);
+    assert.match(s.error, /HTTP 500/);
+    assert.equal(seen.batches.at(-1).length, 200);
+    for (let i = 1; i <= 205; i += 1) {
+      const id = String(i).padStart(3, "0");
+      assert.equal(fs.existsSync(path.join(outbox, `050-batch-${id}.json`)), i > 200, `batch file ${id}`);
+    }
+    for (let i = 201; i <= 205; i += 1) fs.unlinkSync(path.join(outbox, `050-batch-${String(i).padStart(3, "0")}.json`));
   });
 
   await t.test("broken JSON and missing agent_id or ts go to dead-letter and leave no looping outbox file", async () => {

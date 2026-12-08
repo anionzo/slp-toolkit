@@ -219,7 +219,11 @@ async function call(cfg, method, route, body) {
   const text = await resp.text();
   let data = null;
   try { data = JSON.parse(text); } catch { /* keep text */ }
-  return resp.ok ? { ok: true, status: resp.status, data } : { ok: false, status: resp.status, error: redactText(text.slice(0, 300), cfg.key) };
+  return resp.ok ? { ok: true, status: resp.status, data } : { ok: false, status: resp.status, error: redactText(text, cfg.key).slice(0, 300) };
+}
+
+function validEventsAck(data) {
+  return data && typeof data === "object" && !Array.isArray(data) && typeof data.accepted === "number";
 }
 
 async function syncOutbox(cfg, base, hub, hubSupervisors, summary) {
@@ -238,9 +242,9 @@ async function syncOutbox(cfg, base, hub, hubSupervisors, summary) {
   const flush = async () => {
     if (batch.length === 0) return true;
     const res = await call(cfg, "POST", `${base}/events`, { events: batch.map((b) => b.event) });
-    // HTTP 200 is the only delivery acknowledgment; rejected events are dead-lettered but still acknowledged.
-    if (!res.ok || res.status !== 200) { summary.error = `POST events (cloud/outbox): HTTP ${res.status} ${res.error || "expected HTTP 200"}`; return false; }
-    const d = res.data || {};
+    // HTTP 200 with a valid JSON count is the only delivery acknowledgment; rejected events are still acknowledged.
+    if (res.status !== 200 || !validEventsAck(res.data)) { summary.error = `POST events (cloud/outbox): HTTP ${res.status} ${res.error || "invalid acknowledgment"}`; return false; }
+    const d = res.data;
     summary.accepted += Number(d.accepted || 0);
     summary.duplicates += Number(d.duplicates || 0);
     for (const r of Array.isArray(d.rejected) ? d.rejected : []) {
@@ -313,8 +317,8 @@ export async function sync(cfg) {
     const flush = async () => {
       if (batch.length === 0) return true;
       const res = await call(cfg, "POST", `${base}/events`, { events: batch.map((b) => b.event) });
-      if (!res.ok) { summary.error = `POST events (${rel}): HTTP ${res.status} ${res.error}`; return false; }
-      const d = res.data || {};
+      if (res.status !== 200 || !validEventsAck(res.data)) { summary.error = `POST events (${rel}): HTTP ${res.status} ${res.error || "invalid acknowledgment"}`; return false; }
+      const d = res.data;
       summary.accepted += Number(d.accepted || 0);
       summary.duplicates += Number(d.duplicates || 0);
       for (const r of Array.isArray(d.rejected) ? d.rejected : []) {

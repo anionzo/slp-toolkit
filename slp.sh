@@ -908,9 +908,13 @@ now = dt.datetime.now(dt.timezone.utc)
 by_id = {a.get("id"): a for a in agents}
 state_path = os.path.join(data, "watch-state.json")
 try:
-    state = json.load(open(state_path, encoding="utf-8"))
+    with open(state_path, encoding="utf-8") as fh:
+        state = json.load(fh)
 except Exception:
     state = {}
+if not isinstance(state, dict):
+    state = {}
+state_dirty = False
 found = sent = 0
 for p in projs:
     for a in agents:
@@ -918,25 +922,26 @@ for p in projs:
         if lab.get("slp-project") != p or not a.get("updatedAt") or utc(a["updatedAt"]) < now - dt.timedelta(hours=48):
             continue
         name = lab.get("slp-name", "")
-        if a.get("archivedAt") or not name:
-            continue
         report = lab.get("slp-report") or os.path.join(data, "projects", p, "inbox", f"{name}-report.md")
-        if not os.path.isfile(report):
-            continue
-        rt = dt.datetime.fromtimestamp(os.path.getmtime(report), dt.timezone.utc)
-        if rt < utc(a["createdAt"]):
-            continue
-        kind = read_report_kind(report)
-        if kind:
-            rk_key = f"reportKind|{a['id']}|{int(rt.timestamp())}|{kind}"
-            if rk_key not in state:
-                append_report_kind_event(p, a, name, report, kind, now)
-                state[rk_key] = now.isoformat()
-                print(f"[{p}] REPORT {name}: {kind}")
+        report_exists = os.path.isfile(report)
+        rt = None
+        if report_exists:
+            rt = dt.datetime.fromtimestamp(os.path.getmtime(report), dt.timezone.utc)
+            if rt >= utc(a["createdAt"]):
+                kind = read_report_kind(report)
+                if kind:
+                    rk_key = f"reportKind|{a['id']}|{int(rt.timestamp())}|{kind}"
+                    if rk_key not in state:
+                        append_report_kind_event(p, a, name, report, kind, now)
+                        state[rk_key] = now.isoformat()
+                        state_dirty = True
+                        print(f"[{p}] REPORT {name}: {kind}")
         if a.get("status") == "running":
             idle = (now - utc(a["updatedAt"])).total_seconds() / 60
             if idle > 90:
                 print(f"[{p}] {name} ({a.get('shortId')}) đang chạy nhưng {idle:.0f} phút chưa cập nhật")
+            continue
+        if a.get("archivedAt") or not name or not report_exists or rt < utc(a["createdAt"]):
             continue
         parent = lab.get("paseo.parent-agent-id", "")
         lead = by_id.get(parent)
@@ -958,11 +963,22 @@ for p in projs:
         for target in [parent] + [s for s in [sup.get(p)] if s and s != parent]:
             print(f"SEND|{target}|{msg_file}")
         state[key] = f"{now.isoformat()}|{count + 1}"
+        state_dirty = True
         sent += 1
-tmp_state = state_path + ".tmp"
-with open(tmp_state, "w", encoding="utf-8") as fh:
-    json.dump(state, fh, ensure_ascii=False, indent=2)
-os.replace(tmp_state, state_path)
+if state_dirty:
+    fd, tmp_state = tempfile.mkstemp(prefix="watch-state-", suffix=".tmp", dir=data)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_state, state_path)
+    except Exception:
+        try:
+            os.unlink(tmp_state)
+        except OSError:
+            pass
+        raise
 print(f"SUMMARY|{found}|{sent}")
 PY
 )" || { rm -f "$tmp_json"; die "watch lỗi: $out"; }

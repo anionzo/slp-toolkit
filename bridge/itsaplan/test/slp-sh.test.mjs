@@ -253,3 +253,37 @@ test("slp.sh watch records a finished report even while Paseo still marks the ag
   assert.equal(events[0].status, "running");
   assert.equal(events[0].reportKind, "DECISION_REQUEST");
 });
+
+test("slp.sh watch warns for a running agent older than 90 minutes even without a report", () => {
+  const f = fixture();
+  const w = watchFixture(f, "# Báo cáo\nKind: RESULT\n");
+  fs.unlinkSync(w.report);
+  const agents = JSON.parse(fs.readFileSync(w.env.MOCK_PASEO_AGENTS, "utf8"));
+  agents[1].status = "running";
+  agents[1].updatedAt = new Date(Date.now() - 120 * 60_000).toISOString();
+  fs.writeFileSync(w.env.MOCK_PASEO_AGENTS, JSON.stringify(agents));
+
+  const r = runSlp(f, ["watch", "demo"], w.env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /đang chạy nhưng 1\d\d phút chưa cập nhật/);
+  assert.equal(reportKindEvents(f).length, 0);
+});
+
+test("slp.sh watch survives null, array and broken watch-state.json without rewriting clean state", () => {
+  const f = fixture();
+  const w = watchFixture(f, "# Báo cáo\nKind: RESULT\n");
+  fs.unlinkSync(w.report);
+  const agents = JSON.parse(fs.readFileSync(w.env.MOCK_PASEO_AGENTS, "utf8"));
+  agents[1].status = "running";
+  agents[1].updatedAt = new Date(Date.now() - 120 * 60_000).toISOString();
+  fs.writeFileSync(w.env.MOCK_PASEO_AGENTS, JSON.stringify(agents));
+  const stateFile = path.join(f.slpHome, "watch-state.json");
+
+  for (const broken of ["null", "[]", "{broken json"]) {
+    fs.writeFileSync(stateFile, broken);
+    const r = runSlp(f, ["watch", "demo"], w.env);
+    assert.equal(r.status, 0, `${broken}: ${r.stderr}`);
+    assert.match(r.stdout, /đang chạy nhưng/);
+    assert.equal(fs.readFileSync(stateFile, "utf8"), broken);
+  }
+});
