@@ -334,11 +334,20 @@ export class CloudClient {
     duplicates: number;
     rejected: Array<{ index: number; reason?: string }>;
     uploadedCount: number;
+    failedCount: number;
     status: number;
     error?: string;
   }> {
     if (events.length === 0) {
-      return { ok: true, accepted: 0, duplicates: 0, rejected: [], uploadedCount: 0, status: 200 };
+      return {
+        ok: true,
+        accepted: 0,
+        duplicates: 0,
+        rejected: [],
+        uploadedCount: 0,
+        failedCount: 0,
+        status: 200,
+      };
     }
 
     const chunks = chunkEvents(events);
@@ -358,6 +367,7 @@ export class CloudClient {
           duplicates,
           rejected,
           uploadedCount,
+          failedCount: chunk.length,
           status: res.status,
           error: res.error || `HTTP ${res.status} invalid events acknowledgment`,
         };
@@ -372,7 +382,7 @@ export class CloudClient {
       uploadedCount += chunk.length;
     }
 
-    return { ok: true, accepted, duplicates, rejected, uploadedCount, status: 200 };
+    return { ok: true, accepted, duplicates, rejected, uploadedCount, failedCount: 0, status: 200 };
   }
 
   /**

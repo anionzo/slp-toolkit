@@ -347,8 +347,9 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(health, null, 2));
     } else {
       const rssMb = (health.rssBytes / (1024 * 1024)).toFixed(1);
+      const deadLetters = health.spoolDeadLetterCount ?? 0;
       console.log(
-        `slp-agentd v${health.version} status=${health.status} pid=${health.pid} rss=${rssMb}MB spool=${health.spoolCount} (${health.spoolBytes}B) ws=${health.wsState} updated=${health.updatedAt}`,
+        `slp-agentd v${health.version} status=${health.status} pid=${health.pid} rss=${rssMb}MB spool=${health.spoolCount} (${health.spoolBytes}B) deadLetters=${deadLetters} ws=${health.wsState} updated=${health.updatedAt}`,
       );
     }
     return;

@@ -55,6 +55,9 @@ export interface OutboundEventRow {
   nextAttemptAt: number;
   createdAt: number;
   ackedAt: number | null;
+  deadLetteredAt: number | null;
+  deadLetterReason: string | null;
+  lastError: string | null;
 }
 
 export interface SpoolEnqueueInput {
@@ -69,6 +72,8 @@ export interface SpoolStats {
   spoolBytes: number;
   spoolCount: number;
   spoolOldestAt: string | null;
+  spoolDeadLetterCount: number;
+  spoolDeadLetterBytes: number;
   degraded: boolean;
   degradedReasons: string[];
   cursors: Record<string, string>;
@@ -210,6 +215,8 @@ export interface HealthSnapshot {
   spoolBytes: number;
   spoolCount: number;
   spoolOldestAt: string | null;
+  spoolDeadLetterCount: number;
+  spoolDeadLetterBytes: number;
   degraded: boolean;
   degradedReasons: string[];
   wsState: WsConnectionState;

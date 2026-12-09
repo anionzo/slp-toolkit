@@ -92,6 +92,40 @@ function estimateRowBytes(payloadJson: string, dedupKey: string): number {
   return Buffer.byteLength(payloadJson, "utf8") + Buffer.byteLength(dedupKey, "utf8") + 128;
 }
 
+type OutboundEventDbRow = {
+  id: number;
+  kind: SpoolEventKind;
+  dedup_key: string;
+  payload_json: string;
+  payload_sha256: string;
+  priority: SpoolPriority;
+  attempts: number;
+  next_attempt_at: number;
+  created_at: number;
+  acked_at: number | null;
+  dead_lettered_at: number | null;
+  dead_letter_reason: string | null;
+  last_error: string | null;
+};
+
+function mapOutboundEventRow(row: OutboundEventDbRow): OutboundEventRow {
+  return {
+    id: row.id,
+    kind: row.kind,
+    dedupKey: row.dedup_key,
+    payloadJson: row.payload_json,
+    payloadSha256: row.payload_sha256,
+    priority: row.priority,
+    attempts: row.attempts,
+    nextAttemptAt: row.next_attempt_at,
+    createdAt: row.created_at,
+    ackedAt: row.acked_at,
+    deadLetteredAt: row.dead_lettered_at,
+    deadLetterReason: row.dead_letter_reason,
+    lastError: row.last_error,
+  };
+}
+
 export class DurableSpool {
   readonly dbPath: string;
   readonly maxBytes: number;
@@ -206,6 +240,15 @@ export class DurableSpool {
     const cols = this.db.query("PRAGMA table_info(outbound_events)").all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "corrupted")) {
       this.db.exec("ALTER TABLE outbound_events ADD COLUMN corrupted INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!cols.some((c) => c.name === "dead_lettered_at")) {
+      this.db.exec("ALTER TABLE outbound_events ADD COLUMN dead_lettered_at INTEGER;");
+    }
+    if (!cols.some((c) => c.name === "dead_letter_reason")) {
+      this.db.exec("ALTER TABLE outbound_events ADD COLUMN dead_letter_reason TEXT;");
+    }
+    if (!cols.some((c) => c.name === "last_error")) {
+      this.db.exec("ALTER TABLE outbound_events ADD COLUMN last_error TEXT;");
     }
 
     // B1: Migrate mirror_objects.object_id from legacy INTEGER to TEXT (UUID string) without losing rows
@@ -451,24 +494,13 @@ export class DurableSpool {
     const now = nowMs ?? this.nowMs();
     const rows = this.db
       .query(
-        `SELECT id, kind, dedup_key, payload_json, payload_sha256, priority, attempts, next_attempt_at, created_at, acked_at
+        `SELECT id, kind, dedup_key, payload_json, payload_sha256, priority, attempts, next_attempt_at, created_at, acked_at, dead_lettered_at, dead_letter_reason, last_error
          FROM outbound_events
-         WHERE acked_at IS NULL AND corrupted = 0 AND kind = ? AND next_attempt_at <= ?
+         WHERE acked_at IS NULL AND corrupted = 0 AND dead_lettered_at IS NULL AND kind = ? AND next_attempt_at <= ?
          ORDER BY priority DESC, id ASC
          LIMIT ?`,
       )
-      .all(kind, now, limit) as Array<{
-        id: number;
-        kind: SpoolEventKind;
-        dedup_key: string;
-        payload_json: string;
-        payload_sha256: string;
-        priority: SpoolPriority;
-        attempts: number;
-        next_attempt_at: number;
-        created_at: number;
-        acked_at: number | null;
-      }>;
+      .all(kind, now, limit) as OutboundEventDbRow[];
 
     const valid: OutboundEventRow[] = [];
     const corruptedIds: number[] = [];
@@ -478,18 +510,7 @@ export class DurableSpool {
         corruptedIds.push(r.id);
         continue;
       }
-      valid.push({
-        id: r.id,
-        kind: r.kind,
-        dedupKey: r.dedup_key,
-        payloadJson: r.payload_json,
-        payloadSha256: r.payload_sha256,
-        priority: r.priority,
-        attempts: r.attempts,
-        nextAttemptAt: r.next_attempt_at,
-        createdAt: r.created_at,
-        ackedAt: r.acked_at,
-      });
+      valid.push(mapOutboundEventRow(r));
     }
 
     // M2: quarantine checksum-corrupted rows immediately so they never loop forever
@@ -532,23 +553,93 @@ export class DurableSpool {
     ids: readonly number[],
     nowMs?: number,
     randomFn: () => number = Math.random,
+    error: string | null = null,
   ): void {
     if (ids.length === 0) return;
     const now = nowMs ?? this.nowMs();
     const tx = this.db.transaction(() => {
       const getStmt = this.db.query("SELECT attempts FROM outbound_events WHERE id = ?");
       const updStmt = this.db.query(
-        "UPDATE outbound_events SET attempts = ?, next_attempt_at = ? WHERE id = ? AND acked_at IS NULL",
+        "UPDATE outbound_events SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ? AND acked_at IS NULL AND dead_lettered_at IS NULL",
       );
       for (const id of ids) {
         const row = getStmt.get(id) as { attempts: number } | null;
         if (!row) continue;
         const nextAttempts = row.attempts + 1;
         const delayMs = computeBackoffMs(nextAttempts, randomFn);
-        updStmt.run(nextAttempts, now + delayMs, id);
+        updStmt.run(nextAttempts, now + delayMs, error, id);
       }
     });
     tx();
+  }
+
+  markDeadLetter(
+    ids: readonly number[],
+    reason: string,
+    error: string | null,
+    nowMs?: number,
+  ): number {
+    if (ids.length === 0) return 0;
+    const now = nowMs ?? this.nowMs();
+    let changed = 0;
+    const tx = this.db.transaction(() => {
+      const stmt = this.db.query(
+        `UPDATE outbound_events
+         SET attempts = attempts + 1,
+             next_attempt_at = 0,
+             dead_lettered_at = ?,
+             dead_letter_reason = ?,
+             last_error = ?
+         WHERE id = ? AND acked_at IS NULL AND corrupted = 0 AND dead_lettered_at IS NULL`,
+      );
+      for (const id of ids) {
+        changed += Number(stmt.run(now, reason, error, id).changes);
+      }
+    });
+    tx();
+    if (changed > 0) {
+      this.approxUnackedBytes = this.computeUnackedPayloadBytes();
+      this.maybeCheckpoint(false);
+    }
+    return changed;
+  }
+
+  listDeadLetterEvents(limit = 100): OutboundEventRow[] {
+    const rows = this.db
+      .query(
+        `SELECT id, kind, dedup_key, payload_json, payload_sha256, priority, attempts, next_attempt_at, created_at, acked_at, dead_lettered_at, dead_letter_reason, last_error
+         FROM outbound_events
+         WHERE dead_lettered_at IS NOT NULL
+         ORDER BY dead_lettered_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(limit) as OutboundEventDbRow[];
+
+    return rows.map(mapOutboundEventRow);
+  }
+
+  requeueDeadLetters(ids: readonly number[]): number {
+    if (ids.length === 0) return 0;
+    let changed = 0;
+    const tx = this.db.transaction(() => {
+      const stmt = this.db.query(
+        `UPDATE outbound_events
+         SET attempts = 0,
+             next_attempt_at = 0,
+             dead_lettered_at = NULL,
+             dead_letter_reason = NULL,
+             last_error = NULL
+         WHERE id = ? AND acked_at IS NULL AND dead_lettered_at IS NOT NULL`,
+      );
+      for (const id of ids) {
+        changed += Number(stmt.run(id).changes);
+      }
+    });
+    tx();
+    if (changed > 0) {
+      this.approxUnackedBytes = this.computeUnackedPayloadBytes();
+    }
+    return changed;
   }
 
   getCursor(sourceKey: string): string | null {
@@ -649,7 +740,7 @@ export class DurableSpool {
       .query(
         `SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB)) + LENGTH(CAST(dedup_key AS BLOB)) + 128), 0) AS total_bytes
          FROM outbound_events
-         WHERE acked_at IS NULL AND corrupted = 0`,
+         WHERE acked_at IS NULL AND corrupted = 0 AND dead_lettered_at IS NULL`,
       )
       .get() as { total_bytes: number } | null;
     return Number(row?.total_bytes ?? 0);
@@ -658,8 +749,8 @@ export class DurableSpool {
   /**
    * Enforce the 100 MB (configurable) spool budget:
    * 1. Purge acked events first.
-   * 2. If still over quota, evict oldest priority=1 then priority=2 unacked events.
-   * 3. Never evict high-priority (priority=3) coordination events.
+   * 2. If still over quota, evict oldest priority=1 then priority=2 active events.
+   * 3. Never evict high-priority (priority=3) coordination events or dead-letters.
    * 4. Mark degraded=true when over quota or evictions occurred.
    */
   enforceQuota(nowMs?: number): { degraded: boolean; evicted: number; totalBytes: number } {
@@ -695,7 +786,7 @@ export class DurableSpool {
             .query(
               `SELECT id, LENGTH(CAST(payload_json AS BLOB)) + LENGTH(CAST(dedup_key AS BLOB)) + 128 AS sz
                FROM outbound_events
-               WHERE acked_at IS NULL AND corrupted = 0 AND priority = ?
+               WHERE acked_at IS NULL AND corrupted = 0 AND dead_lettered_at IS NULL AND priority = ?
                ORDER BY created_at ASC, id ASC
                LIMIT 100`,
             )
@@ -758,9 +849,18 @@ export class DurableSpool {
                 MIN(created_at) AS oldest_at,
                 COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB)) + LENGTH(CAST(dedup_key AS BLOB)) + 128), 0) AS bytes
          FROM outbound_events
-         WHERE acked_at IS NULL AND corrupted = 0`,
+         WHERE acked_at IS NULL AND corrupted = 0 AND dead_lettered_at IS NULL`,
       )
       .get() as { cnt: number; oldest_at: number | null; bytes: number };
+
+    const deadLetters = this.db
+      .query(
+        `SELECT COUNT(*) AS cnt,
+                COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB)) + LENGTH(CAST(dedup_key AS BLOB)) + 128), 0) AS bytes
+         FROM outbound_events
+         WHERE dead_lettered_at IS NOT NULL`,
+      )
+      .get() as { cnt: number; bytes: number };
 
     const degradedReasons: string[] = [];
     if (this.getMeta("spool_degraded") === "1" || Number(agg.bytes) > this.maxBytes) {
@@ -769,11 +869,16 @@ export class DurableSpool {
     if (this.getMeta("checksum_corruption_detected") === "1") {
       degradedReasons.push("spool_checksum_corruption");
     }
+    if (Number(deadLetters.cnt) > 0) {
+      degradedReasons.push("spool_dead_letters");
+    }
 
     return {
       spoolBytes: Number(agg.bytes ?? 0),
       spoolCount: Number(agg.cnt ?? 0),
       spoolOldestAt: agg.oldest_at !== null ? new Date(agg.oldest_at).toISOString() : null,
+      spoolDeadLetterCount: Number(deadLetters.cnt ?? 0),
+      spoolDeadLetterBytes: Number(deadLetters.bytes ?? 0),
       degraded: degradedReasons.length > 0,
       degradedReasons,
       cursors: this.getAllCursors(),
