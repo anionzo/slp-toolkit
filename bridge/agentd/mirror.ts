@@ -168,19 +168,107 @@ function formatFrontmatterValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function stripYamlComment(raw: string): string {
+  const first = raw.search(/\S/);
+  if (first === -1) return raw;
+  let inSingle = raw[first] === "'";
+  let inDouble = raw[first] === '"';
+  let escaped = false;
+  for (let i = first + (inSingle || inDouble ? 1 : 0); i < raw.length; i++) {
+    const ch = raw[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        if (raw[i + 1] === "'") i += 1;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw;
+}
+
+function splitFlowArrayItems(inner: string): string[] | null {
+  if (inner.trim() === '') return [];
+  const items: string[] = [];
+  let itemStart = 0;
+  let atItemStart = true;
+  let quote: 'single' | 'double' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote === 'double') {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === 'single') {
+      if (ch === "'") {
+        if (inner[i + 1] === "'") i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === ',') {
+      items.push(inner.slice(itemStart, i));
+      itemStart = i + 1;
+      atItemStart = true;
+      continue;
+    }
+    if (!atItemStart) continue;
+    if (ch === '"' || ch === "'") {
+      quote = ch === '"' ? 'double' : 'single';
+      atItemStart = false;
+    } else if (!/\s/.test(ch)) {
+      atItemStart = false;
+    }
+  }
+  if (quote !== null) return null;
+  items.push(inner.slice(itemStart));
+  if (items.some((item) => item.trim() === '')) return null;
+  return items;
+}
+
+function parseYamlFlowArray(trimmed: string): unknown[] | null {
+  if (!trimmed.endsWith(']')) return null;
+  const items = splitFlowArrayItems(trimmed.slice(1, -1));
+  if (!items) return null;
+  const values: unknown[] = [];
+  for (const item of items) {
+    const scalar = item.trim();
+    if (scalar.startsWith('[') || scalar.startsWith('{')) return null;
+    values.push(parseFrontmatterValue(scalar));
+  }
+  return values;
+}
+
 function parseFrontmatterValue(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (trimmed === "" || trimmed === "null" || trimmed === "~") return null;
-  if (trimmed === "true") return true;
-  if (trimmed === "false") return false;
+  const trimmed = stripYamlComment(raw).trim();
+  if (trimmed === '' || trimmed === 'null' || trimmed === '~') return null;
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
   if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
     const num = Number(trimmed);
     if (Number.isFinite(num)) return num;
   }
-  if (trimmed.startsWith('"') || trimmed.startsWith("[") || trimmed.startsWith("{")) {
+  if (trimmed.startsWith('"') || trimmed.startsWith('[') || trimmed.startsWith('{')) {
     try {
       return JSON.parse(trimmed);
     } catch {
+      if (trimmed.startsWith('[')) {
+        const flowArray = parseYamlFlowArray(trimmed);
+        if (flowArray !== null) return flowArray;
+      }
       return trimmed;
     }
   }
@@ -188,6 +276,56 @@ function parseFrontmatterValue(raw: string): unknown {
     return trimmed.slice(1, -1).replace(/''/g, "'");
   }
   return trimmed;
+}
+
+function parseBlockSequenceScalar(raw: string): unknown {
+  const trimmed = stripYamlComment(raw).trim();
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) return trimmed;
+  return parseFrontmatterValue(trimmed);
+}
+
+function parseFrontmatterBlock(fmRaw: string): Record<string, unknown> {
+  const frontmatter: Record<string, unknown> = {};
+  const lines = fmRaw.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^\s/.test(line)) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) continue;
+    const key = trimmed.slice(0, colon).trim();
+    const val = trimmed.slice(colon + 1);
+    if (!key) continue;
+
+    if (stripYamlComment(val).trim() !== '') {
+      frontmatter[key] = parseFrontmatterValue(val);
+      continue;
+    }
+
+    const items: string[] = [];
+    let j = i + 1;
+    while (j < lines.length) {
+      const itemLine = lines[j];
+      const itemTrimmed = itemLine.trim();
+      if (!itemTrimmed || itemTrimmed.startsWith('#')) {
+        j += 1;
+        continue;
+      }
+      if (!/^\s/.test(itemLine)) break;
+      if (itemTrimmed !== '-' && !itemTrimmed.startsWith('- ')) break;
+      items.push(itemTrimmed === '-' ? '' : itemTrimmed.slice(1).trim());
+      j += 1;
+    }
+
+    if (items.length > 0) {
+      frontmatter[key] = items.map((item) => (item === '' ? null : parseBlockSequenceScalar(item)));
+      i = j - 1;
+    } else {
+      frontmatter[key] = null;
+    }
+  }
+  return frontmatter;
 }
 
 export function formatCanonicalFrontmatter(fields: Record<string, unknown>): string {
@@ -205,15 +343,7 @@ export function parseFrontmatterFields(canonicalContent: string): Record<string,
   const afterClose = canonicalContent.slice(endIdx + 4);
   if (afterClose !== "" && !afterClose.startsWith("\n")) return frontmatter;
   const fmRaw = canonicalContent.slice(4, endIdx);
-  for (const line of fmRaw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const colon = trimmed.indexOf(":");
-    if (colon <= 0) continue;
-    const key = trimmed.slice(0, colon).trim();
-    const val = trimmed.slice(colon + 1);
-    if (key) frontmatter[key] = parseFrontmatterValue(val);
-  }
+  Object.assign(frontmatter, parseFrontmatterBlock(fmRaw));
   return frontmatter;
 }
 

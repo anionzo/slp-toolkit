@@ -9,6 +9,8 @@ import { loadAgentdConfig, parseCliArgs } from "../index.ts";
 import {
   computeCanonicalHashes,
   entityTypeFromKnownsPath,
+  formatCanonicalFrontmatter,
+  parseFrontmatterFields,
   MirrorEngine,
   MirrorSecurityError,
   MirrorStateError,
@@ -237,6 +239,55 @@ describe("SQLite schema migration & canonical hashing (AC-1)", () => {
     expect(entityTypeFromKnownsPath("docs/spec.md")).toBe("document");
     expect(entityTypeFromKnownsPath("memory/m-1.md")).toBe("memory");
     expect(entityTypeFromKnownsPath("decisions/d-1.md")).toBe("decision");
+  });
+
+  test("parses legacy YAML block sequences, flow scalar arrays and comments with canonical round-trip", () => {
+    const raw = [
+      "---",
+      "tags:",
+      "  - word",
+      "  - source-profiling",
+      "  - report-export",
+      "  - 260828",
+      'flow: [one, "two, too", \'three\', 4, false, null]',
+      'json: [{"ref":"doc:one","kind":"document"}]',
+      "scalar: plain value # trailing comment",
+      'quoted: "A # B" # trailing comment',
+      "emptyFlow: []",
+      "emptyBlock:",
+      "commentedBlock: # trailing comment",
+      "  - alpha",
+      "blockNested:",
+      "  - [unsupported]",
+      "nested: [[unsupported]]",
+      "brokenFlow: [unclosed, 'x'",
+      'brokenQuote: "unclosed',
+      "---",
+      "",
+      "Body",
+    ].join("\n");
+
+    const fields = parseFrontmatterFields(raw);
+    expect(fields).toEqual({
+      tags: ["word", "source-profiling", "report-export", 260828],
+      flow: ["one", "two, too", "three", 4, false, null],
+      json: [{ ref: "doc:one", kind: "document" }],
+      scalar: "plain value",
+      quoted: "A # B",
+      emptyFlow: [],
+      emptyBlock: null,
+      commentedBlock: ["alpha"],
+      blockNested: ["[unsupported]"],
+      nested: "[[unsupported]]",
+      brokenFlow: "[unclosed, 'x'",
+      brokenQuote: '"unclosed',
+    });
+
+    const canonicalFm = formatCanonicalFrontmatter(fields);
+    const canonical = `---\n${canonicalFm}\n---\n\nBody\n`;
+    const roundTrip = parseFrontmatterFields(canonical);
+    expect(roundTrip).toEqual(fields);
+    expect(computeCanonicalHashes(canonical).frontmatterHash).toBe(sha256Hex(canonicalFm));
   });
 });
 
