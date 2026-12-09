@@ -204,8 +204,8 @@ describe("DeliveryEngine & ProcessAdapter (AC-1, AC-4, AC-6, AC-8, FR-6, FR-7, F
     const spool = new DurableSpool({ dbPath: path.join(home, "agentd", "spool.db") });
 
     const begins: string[] = [];
-    const acks: Array<{ messageId: string; leaseToken: string; duplicate?: boolean; spawnedAgentId?: string }> = [];
-    const releases: Array<{ messageId: string; permanent: boolean; reason: string }> = [];
+    const acks: Array<{ messageId: string; leaseToken: string; leaseOwner?: string }> = [];
+    const releases: Array<{ messageId: string; permanent: boolean; errorMessage: string; errorCode?: string; failureReason?: string }> = [];
     let tokenIssued = 0;
 
     let queue: InboxMessage[] = [
@@ -360,7 +360,6 @@ describe("DeliveryEngine & ProcessAdapter (AC-1, AC-4, AC-6, AC-8, FR-6, FR-7, F
       spool,
       cloudClient,
       processAdapter,
-      issueSessionTokens: true,
     });
 
     try {
@@ -381,22 +380,21 @@ describe("DeliveryEngine & ProcessAdapter (AC-1, AC-4, AC-6, AC-8, FR-6, FR-7, F
 
       // Verify deleted agent caused permanent release agent_not_found and NEVER spawned a new agent
       const deletedRel = releases.find((r) => r.messageId === "m3-deleted");
-      expect(deletedRel).toEqual(expect.objectContaining({ permanent: true, reason: "agent_not_found" }));
+      expect(deletedRel).toEqual(expect.objectContaining({ permanent: true, errorMessage: "agent_not_found", errorCode: "agent_not_found" }));
 
-      // Verify dispatch used arg-array, injected PRO_SLP_SESSION_TOKEN & PASEO_AGENT_ID, stripped ITSAPLAN_API_KEY
-      expect(tokenIssued).toBe(1);
+      // Verify dispatch used arg-array, passed PASEO_AGENT_ID, injected no pre-launch token, stripped ITSAPLAN_API_KEY
+      expect(tokenIssued).toBe(0);
       const dispatchCall = spawnCalls.find((c) => c.argv.includes("run"))!;
       expect(dispatchCall.argv[0]).toBe("bash");
       expect(dispatchCall.argv).toContain("--issue-key");
       expect(dispatchCall.argv).toContain("ITSAP-18");
-      expect(dispatchCall.env.PRO_SLP_SESSION_TOKEN).toBe("pro_slp_tok_scoped_xyz");
+      expect(dispatchCall.env.PRO_SLP_SESSION_TOKEN).toBeUndefined();
       expect(dispatchCall.env.PASEO_AGENT_ID).toBe("lead-parent-1");
       expect(dispatchCall.env.ITSAPLAN_API_KEY).toBeUndefined();
-      expect(acks.find((a) => a.messageId === "m4-dispatch-ok")?.spawnedAgentId).toBe("new-peer-99");
 
       // Verify disallowed projects released permanently without calling spawn or session-tokens
-      expect(releases.find((r) => r.messageId === "m5-dispatch-denied")?.reason).toBe("unsafe_project_name");
-      expect(releases.find((r) => r.messageId === "m6-dispatch-unlisted")?.reason).toBe("project_not_allowed");
+      expect(releases.find((r) => r.messageId === "m5-dispatch-denied")?.errorCode).toBe("unsafe_project_name");
+      expect(releases.find((r) => r.messageId === "m6-dispatch-unlisted")?.errorCode).toBe("project_not_allowed");
       expect(spawnCalls.length).toBe(4); // m1, m2, m3 (send), m4 (dispatch) — ZERO for m5/m6
 
       // AC-1 / FR-6: Redeliver m1-online with a NEW leaseToken (simulating lost ack) -> MUST NOT re-run paseo send, MUST ack!
@@ -428,7 +426,7 @@ describe("DeliveryEngine & ProcessAdapter (AC-1, AC-4, AC-6, AC-8, FR-6, FR-7, F
       expect(r2.releasedTransient).toBe(1);
       expect(spawnCalls.length).toBe(callsBeforeRedelivery); // ZERO extra spawns!
       expect(acks.find((a) => a.leaseToken === "lease-m1-2")).toEqual(
-        expect.objectContaining({ messageId: "m1-online", duplicate: true }),
+        expect.objectContaining({ messageId: "m1-online" }),
       );
 
       // Verify cross-platform Windows PowerShell arg-array construction (no shell interpolation)

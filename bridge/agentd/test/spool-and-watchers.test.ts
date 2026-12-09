@@ -353,7 +353,7 @@ describe("SlpFileWatcher, 6-section report parser, and secret redaction (AC-7, N
       expect(payload.recipientType).toBe("session");
       expect(payload.recipientId).toBe("agent-lead-1");
       expect(payload.structuredPayload.issueKey).toBe("ITSAP-18");
-      expect(payload.structuredPayload.agentId).toBe("agent-peer-1");
+      expect(payload.origin.agentId).toBe("agent-peer-1");
       expect(payload.structuredPayload.candidateSha).toBe("abc1234");
     } finally {
       spool.close();

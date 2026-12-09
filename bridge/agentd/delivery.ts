@@ -48,9 +48,8 @@ export interface DeliveryEngineOptions {
   spool: DurableSpool;
   cloudClient: CloudClient;
   processAdapter: ProcessAdapter;
-  issueSessionTokens?: boolean;
   leaseBatchSize?: number;
-  leaseSeconds?: number;
+  leaseTtlSeconds?: number;
   onError?: (error: string) => void;
   nowMs?: () => number;
 }
@@ -78,14 +77,27 @@ function stringField(obj: Record<string, unknown> | null | undefined, key: strin
   return typeof val === "string" && val.trim() ? val.trim() : undefined;
 }
 
+const STABLE_FAILURE_CODE_RE = /^[a-z][a-z0-9_:-]{0,99}$/;
+
+function releaseFailureFields(reason: string): {
+  errorMessage: string;
+  errorCode?: string;
+  failureReason?: string;
+} {
+  const firstLine = reason.trim().split(/\r?\n/, 1)[0]?.trim() || "delivery_failure";
+  if (STABLE_FAILURE_CODE_RE.test(firstLine)) {
+    return { errorMessage: reason, errorCode: firstLine, failureReason: firstLine };
+  }
+  return { errorMessage: reason };
+}
+
 export class DeliveryEngine {
   private readonly slpHome: string;
   private readonly spool: DurableSpool;
   private readonly cloudClient: CloudClient;
   private readonly processAdapter: ProcessAdapter;
-  private readonly issueSessionTokens: boolean;
   private readonly leaseBatchSize: number;
-  private readonly leaseSeconds: number;
+  private readonly leaseTtlSeconds: number;
   private readonly onError?: (error: string) => void;
   private readonly nowMs: () => number;
 
@@ -96,9 +108,8 @@ export class DeliveryEngine {
     this.spool = options.spool;
     this.cloudClient = options.cloudClient;
     this.processAdapter = options.processAdapter;
-    this.issueSessionTokens = options.issueSessionTokens ?? true;
     this.leaseBatchSize = options.leaseBatchSize ?? 20;
-    this.leaseSeconds = options.leaseSeconds ?? 120;
+    this.leaseTtlSeconds = options.leaseTtlSeconds ?? 120;
     this.onError = options.onError;
     this.nowMs = options.nowMs ?? (() => Date.now());
   }
@@ -119,7 +130,7 @@ export class DeliveryEngine {
     try {
       const leaseRes = await this.cloudClient.leaseInboxMessages({
         limit: this.leaseBatchSize,
-        leaseSeconds: this.leaseSeconds,
+        leaseTtlSeconds: this.leaseTtlSeconds,
       });
       if (!leaseRes.ok || !leaseRes.data) {
         if (leaseRes.status !== 404) {
@@ -175,7 +186,6 @@ export class DeliveryEngine {
       const ackRes = await this.cloudClient.ackDelivery({
         messageId: msg.id,
         leaseToken: msg.leaseToken,
-        duplicate: true,
       });
       if (!ackRes.ok) {
         this.onError?.(`duplicate delivery/ack failed for ${msg.id}: HTTP ${ackRes.status}`);
@@ -214,7 +224,7 @@ export class DeliveryEngine {
           messageId: msg.id,
           leaseToken: msg.leaseToken,
           permanent: true,
-          reason: sendRes.kind === "agent_not_found" ? "agent_not_found" : sendRes.reason,
+          ...releaseFailureFields(sendRes.kind === "agent_not_found" ? "agent_not_found" : sendRes.reason),
         });
         return state;
       }
@@ -224,7 +234,7 @@ export class DeliveryEngine {
         messageId: msg.id,
         leaseToken: msg.leaseToken,
         permanent: false,
-        reason: sendRes.reason,
+        ...releaseFailureFields(sendRes.reason),
       });
       return state;
     }
@@ -238,7 +248,7 @@ export class DeliveryEngine {
           messageId: msg.id,
           leaseToken: msg.leaseToken,
           permanent: true,
-          reason: allow.reason,
+          ...releaseFailureFields(allow.reason),
         });
         return state;
       }
@@ -257,52 +267,20 @@ export class DeliveryEngine {
         stringField(sp, "origin") ||
         `itsaplan-inbox:${msg.id}`;
 
-      let sessionToken: string | undefined;
-      let issuedTokenId: string | undefined;
-      if (this.issueSessionTokens) {
-        const tokRes = await this.cloudClient.issueSessionToken({
-          role,
-          projectKey: msg.projectKey || project,
-          taskId,
-        });
-        if (tokRes.ok && tokRes.data?.token) {
-          sessionToken = tokRes.data.token;
-          issuedTokenId = tokRes.data.tokenId;
-        }
-      }
-
-      const revokeIssuedToken = async () => {
-        if (!sessionToken && !issuedTokenId) return;
-        try {
-          await this.cloudClient.revokeSessionToken({
-            ...(issuedTokenId ? { tokenId: issuedTokenId } : {}),
-          });
-        } catch {
-          // best-effort token revocation on failed dispatch
-        }
-      };
-
-      let dispatchRes: Awaited<ReturnType<ProcessAdapter["dispatchProject"]>>;
-      try {
-        dispatchRes = await this.processAdapter.dispatchProject({
-          project,
-          messageId: msg.id,
-          subject: msg.subject,
-          body: msg.body,
-          origin: originLabel,
-          taskId,
-          issueKey,
-          reportPath,
-          parentAgentId,
-          role,
-          name,
-          sessionToken,
-        });
-      } catch (err) {
-        // B3: revoke issued token if dispatch throws unexpectedly
-        await revokeIssuedToken();
-        throw err;
-      }
+      // Pre-launch session tokens are unsupported: the target agentId exists only after slp run creates it.
+      const dispatchRes = await this.processAdapter.dispatchProject({
+        project,
+        messageId: msg.id,
+        subject: msg.subject,
+        body: msg.body,
+        origin: originLabel,
+        taskId,
+        issueKey,
+        reportPath,
+        parentAgentId,
+        role,
+        name,
+      });
 
       if (dispatchRes.ok) {
         this.spool.recordDelivered(msg.id, msg.leaseToken, this.nowMs());
@@ -310,16 +288,12 @@ export class DeliveryEngine {
         const ackRes = await this.cloudClient.ackDelivery({
           messageId: msg.id,
           leaseToken: msg.leaseToken,
-          spawnedAgentId: dispatchRes.agentId || undefined,
         });
         if (!ackRes.ok) {
           this.onError?.(`delivery/ack failed after dispatch for ${msg.id}: HTTP ${ackRes.status}`);
         }
         return state;
       }
-
-      // B3: best-effort revoke session token when dispatch fails!
-      await revokeIssuedToken();
 
       state = transitionDelivery(
         state,
@@ -329,7 +303,7 @@ export class DeliveryEngine {
         messageId: msg.id,
         leaseToken: msg.leaseToken,
         permanent: dispatchRes.permanent,
-        reason: dispatchRes.reason,
+        ...releaseFailureFields(dispatchRes.reason),
       });
       return state;
     }
@@ -340,7 +314,7 @@ export class DeliveryEngine {
       messageId: msg.id,
       leaseToken: msg.leaseToken,
       permanent: true,
-      reason: "unsupported_recipient_or_kind",
+      ...releaseFailureFields("unsupported_recipient_or_kind"),
     });
     return state;
   }

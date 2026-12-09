@@ -115,38 +115,67 @@ export interface RegistryEventPayload {
   [key: string]: unknown;
 }
 
-export interface ReportOrigin {
-  source: "agentd_file_capture";
-  hubId: string;
-  project: string;
-  role?: string;
-  agentId?: string;
-  agentName?: string;
-  reportPath: string;
-  fileSha256: string;
-  fileSize: number;
+export type InboxRecipientType = "user" | "hub" | "project" | "session";
+
+export type InboxMessageKind =
+  | "dispatch"
+  | "assignment"
+  | "feedback"
+  | "question"
+  | "report"
+  | "decision_request"
+  | "warning"
+  | "control";
+
+export interface SlpInboxStructuredPayload {
+  acceptanceCriteria?: string[];
+  candidateSha?: string;
+  reportPath?: string;
+  issueId?: number;
+  issueKey?: string;
+  conflictId?: string;
+  decisionId?: string;
+  taskRef?: string;
+  metadata?: Record<string, unknown>;
 }
 
-export interface ReportUploadPayload {
-  recipientType: "user" | "hub" | "project" | "session";
-  recipientId: string;
-  kind: "report";
-  reportKind: ReportKind;
+export interface SlpInboxOriginInput {
+  source?: string;
+  machine?: string;
+  hubId?: string;
+  agentId?: string;
+  taskRef?: string;
+  reportPath?: string;
+}
+
+export interface SendSlpInboxMessageBody {
   projectKey?: string;
+  threadId?: string;
+  recipientType: InboxRecipientType;
+  recipientId: string;
+  kind: InboxMessageKind;
+  reportKind?: ReportKind;
   subject: string;
   body: string;
+  structuredPayload?: SlpInboxStructuredPayload;
+  priority?: "low" | "normal" | "high" | "urgent";
+  ttlPolicy?: "1h" | "24h" | "7d" | "none";
+  maxAttempts?: number;
   idempotencyKey: string;
+  origin?: SlpInboxOriginInput;
+}
+
+export interface ReportOrigin extends SlpInboxOriginInput {
+  source: "agentd_file_capture";
+}
+
+export type ReportStructuredPayload = SlpInboxStructuredPayload;
+
+export interface ReportUploadPayload extends SendSlpInboxMessageBody {
+  kind: "report";
+  reportKind: ReportKind;
+  structuredPayload: ReportStructuredPayload;
   origin: ReportOrigin;
-  structuredPayload: {
-    reportPath: string;
-    reportKind: ReportKind;
-    candidateSha?: string;
-    baseSha?: string;
-    branch?: string;
-    issueKey?: string;
-    issueId?: number;
-    agentId?: string;
-  };
 }
 
 export interface InboxMessage {
@@ -154,9 +183,9 @@ export interface InboxMessage {
   teamId?: number | string;
   projectKey?: string | null;
   threadId?: string | null;
-  recipientType: "user" | "hub" | "project" | "session";
+  recipientType: InboxRecipientType;
   recipientId: string;
-  kind: "dispatch" | "assignment" | "feedback" | "question" | "report" | "decision_request" | "warning" | "control";
+  kind: InboxMessageKind;
   reportKind?: ReportKind | null;
   subject?: string | null;
   body: string;
@@ -453,6 +482,7 @@ export interface AgentdConfig {
   rssWarnBytes: number;
   rssWarnDurationMs: number;
   maxReportBytes: number;
+  // Legacy cloud.json flag; ignored because pre-launch issuance is unsupported.
   issueSessionTokens: boolean;
   enableFsWatch: boolean;
   enableWs: boolean;

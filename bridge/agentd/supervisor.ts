@@ -274,7 +274,6 @@ export class AgentdSupervisor {
       spool: this.spool,
       cloudClient: this.cloudClient,
       processAdapter: this.processAdapter,
-      issueSessionTokens: deps.config.issueSessionTokens,
       onError: recordError,
       nowMs: this.nowMs,
     });
