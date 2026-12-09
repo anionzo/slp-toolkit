@@ -82,12 +82,6 @@ export class DurableSpool {
         corrupted INTEGER NOT NULL DEFAULT 0
       );
 
-      CREATE INDEX IF NOT EXISTS idx_outbound_events_ready
-        ON outbound_events (acked_at, corrupted, kind, next_attempt_at, priority DESC, id ASC);
-
-      CREATE INDEX IF NOT EXISTS idx_outbound_events_evict
-        ON outbound_events (acked_at, priority ASC, created_at ASC, id ASC);
-
       CREATE TABLE IF NOT EXISTS cursors (
         source_key TEXT PRIMARY KEY,
         offset_value TEXT NOT NULL,
@@ -115,11 +109,19 @@ export class DurableSpool {
       );
     `);
 
-    // Upgrade older spool DBs created before the `corrupted` quarantine column existed
+    // Upgrade older spool DBs created before the `corrupted` quarantine column existed BEFORE creating indexes on it
     const cols = this.db.query("PRAGMA table_info(outbound_events)").all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "corrupted")) {
       this.db.exec("ALTER TABLE outbound_events ADD COLUMN corrupted INTEGER NOT NULL DEFAULT 0;");
     }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_outbound_events_ready
+        ON outbound_events (acked_at, corrupted, kind, next_attempt_at, priority DESC, id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_outbound_events_evict
+        ON outbound_events (acked_at, priority ASC, created_at ASC, id ASC);
+    `);
   }
 
   private syncByteCounters(): void {

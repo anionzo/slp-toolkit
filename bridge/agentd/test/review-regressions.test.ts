@@ -724,4 +724,207 @@ describe("B5: graceful shutdown in-flight drain, SIGKILL escalation, and per-mes
       fs.rmSync(home, { recursive: true, force: true });
     }
   });
+
+  test("B5a: stop() during start()->runOnce()->flushSpoolOnce() does not throw closed DB error", async () => {
+    const home = makeTempDir("slp-b5a-runonce-race-");
+    const outboxDir = path.join(home, "cloud", "outbox");
+    fs.mkdirSync(outboxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(outboxDir, "b5a-ev-1.json"),
+      JSON.stringify({
+        event_id: "b5a-ev-1",
+        agent_id: "agent-b5a",
+        turn_id: "t1",
+        outcome: "completed",
+        error: null,
+        project: "demo",
+        role: "peer",
+        name: "p1",
+        task_id: "T-1",
+        origin: "lead",
+        report_path: "",
+        cwd: "/tmp",
+        ts: 1733700000,
+      }),
+      "utf8",
+    );
+
+    let eventsPostStarted!: () => void;
+    const waitEventsPostStarted = new Promise<void>((resolve) => {
+      eventsPostStarted = resolve;
+    });
+    let releaseEventsPost!: () => void;
+    const waitReleaseEventsPost = new Promise<void>((resolve) => {
+      releaseEventsPost = resolve;
+    });
+
+    const config: AgentdConfig = {
+      slpHome: home,
+      apiUrl: "http://mock.local",
+      teamId: "1",
+      hubId: HUB.hubId,
+      apiKey: "itsap_b5a_race_key_1234",
+      keyEnv: "ITSAPLAN_API_KEY",
+      sendPaths: true,
+      paseoWsUrl: "ws://127.0.0.1:1/ws",
+      paseoBin: "paseo",
+      slpScript: "slp.sh",
+      reportPattern: "*-report.md",
+      syncScopes: [],
+      pollIntervalMs: 50,
+      sweepIntervalMs: 50,
+      heartbeatIntervalMs: 50,
+      spoolMaxBytes: 100 * 1024 * 1024,
+      rssWarnBytes: 100 * 1024 * 1024,
+      rssWarnDurationMs: 300_000,
+      maxReportBytes: 256 * 1024,
+      issueSessionTokens: false,
+      enableFsWatch: false,
+      enableWs: false,
+    };
+
+    const sup = new AgentdSupervisor({
+      config,
+      hub: HUB,
+      registerSignals: false,
+      fetchFn: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/events")) {
+          eventsPostStarted();
+          await waitReleaseEventsPost;
+          return Response.json({ accepted: 1, duplicates: 0, rejected: [] });
+        }
+        return Response.json({ ok: true, messages: [], revs: {} });
+      },
+    });
+
+    try {
+      const startP = sup.start();
+      await waitEventsPostStarted;
+
+      // Trigger stop() right in the middle of start()->runOnce()->flushSpoolOnce()!
+      const stopP = sup.stop();
+      await Bun.sleep(20);
+      expect(sup.spool.isClosed()).toBe(false);
+
+      releaseEventsPost();
+      // Both must resolve cleanly with ZERO "Cannot use a closed database" errors!
+      await Promise.all([startP, stopP]);
+
+      expect(sup.getState()).toBe("stopped");
+      expect(sup.spool.isClosed()).toBe(true);
+
+      // Calling emitHeartbeatOnce / runOnce after stop must also be safe no-ops
+      const hbAfter = await sup.emitHeartbeatOnce();
+      expect(hbAfter.ok).toBe(false);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("B5b: trackInFlight rejection caught by caller causes zero unhandled rejections in Bun", async () => {
+    const supervisorModulePath = path.resolve(import.meta.dir, "../supervisor.ts");
+    const home = makeTempDir("slp-b5b-unhandled-");
+    const script = `
+      import { AgentdSupervisor } from ${JSON.stringify(supervisorModulePath)};
+      const sup = new AgentdSupervisor({
+        config: {
+          slpHome: ${JSON.stringify(home)},
+          apiUrl: "http://mock.local",
+          teamId: "1",
+          hubId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          apiKey: "itsap_b5b_test_key_1234",
+          keyEnv: "ITSAPLAN_API_KEY",
+          sendPaths: true,
+          paseoWsUrl: "ws://127.0.0.1:1/ws",
+          paseoBin: "paseo",
+          slpScript: "slp.sh",
+          reportPattern: "*-report.md",
+          syncScopes: [],
+          pollIntervalMs: 5000,
+          sweepIntervalMs: 5000,
+          heartbeatIntervalMs: 5000,
+          spoolMaxBytes: 104857600,
+          rssWarnBytes: 104857600,
+          rssWarnDurationMs: 300000,
+          maxReportBytes: 262144,
+          issueSessionTokens: false,
+          enableFsWatch: false,
+          enableWs: false,
+        },
+        hub: { hubId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" },
+        registerSignals: false,
+      });
+      try {
+        // Force a tracked promise to reject and catch it cleanly at caller boundary
+        await sup["trackInFlight"](Promise.reject(new Error("expected tracked rejection")));
+      } catch (err) {
+        if (!(err instanceof Error) || err.message !== "expected tracked rejection") {
+          process.exit(2);
+        }
+      }
+      await sup.stop();
+      // Give microtask queue a tick to surface any unhandled rejection
+      await Bun.sleep(20);
+      console.log("NO_UNHANDLED_REJECTION");
+    `;
+
+    try {
+      const proc = Bun.spawn(["bun", "-e", script], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+        proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+        proc.exited,
+      ]);
+      expect(exitCode).toBe(0);
+      expect(stderr).toBe("");
+      expect(stdout.trim()).toBe("NO_UNHANDLED_REJECTION");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("spool schema migration safely adds corrupted column before creating index on legacy DB", () => {
+    const dir = makeTempDir("slp-legacy-spool-");
+    const dbPath = path.join(dir, "spool.db");
+    try {
+      // Simulate a legacy DB created before the `corrupted` column existed
+      const legacy = new Database(dbPath, { create: true });
+      legacy.exec(`
+        CREATE TABLE outbound_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL,
+          dedup_key TEXT NOT NULL UNIQUE,
+          payload_json TEXT NOT NULL,
+          payload_sha256 TEXT NOT NULL,
+          priority INTEGER NOT NULL DEFAULT 2,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          acked_at INTEGER
+        );
+      `);
+      legacy.close();
+
+      // Opening with DurableSpool MUST migrate cleanly without "no such column: corrupted"
+      const spool = new DurableSpool({ dbPath });
+      try {
+        const enq = spool.enqueueEvent({
+          kind: "registry_event",
+          dedupKey: "migrated-1",
+          payload: { ts: "2026-12-09T08:00:00.000Z", event: "status", agentId: "a-mig" },
+        });
+        expect(enq.inserted).toBe(true);
+        const ready = spool.claimReadyEvents("registry_event", 10);
+        expect(ready.length).toBe(1);
+      } finally {
+        spool.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

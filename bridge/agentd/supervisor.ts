@@ -182,6 +182,7 @@ export class AgentdSupervisor {
   private signalHandler: (() => void) | null = null;
   private readonly inFlight = new Set<Promise<unknown>>();
   private stopPromise: Promise<void> | null = null;
+  private lastHealth: HealthSnapshot | null = null;
 
   constructor(deps: AgentdSupervisorDeps) {
     this.config = deps.config;
@@ -285,14 +286,39 @@ export class AgentdSupervisor {
 
   private trackInFlight<T>(promise: Promise<T>): Promise<T> {
     this.inFlight.add(promise);
-    promise.finally(() => {
+    const done = () => {
       this.inFlight.delete(promise);
-    });
+    };
+    promise.then(done, done);
     return promise;
   }
 
   private canAccessSpool(): boolean {
     return this.state !== "stopping" && !this.spool.isClosed();
+  }
+
+  private buildClosedFallbackHealth(): HealthSnapshot {
+    const rss = this.rssMonitor.sample();
+    return {
+      status: rss.rssWarning ? "degraded" : "healthy",
+      version: AGENTD_VERSION,
+      pid: process.pid,
+      startedAt: this.startedAt,
+      updatedAt: new Date(this.nowMs()).toISOString(),
+      rssBytes: rss.rssBytes,
+      rssWarning: rss.rssWarning,
+      rssWarnSince: rss.rssWarnSince,
+      spoolBytes: 0,
+      spoolCount: 0,
+      spoolOldestAt: null,
+      degraded: rss.rssWarning,
+      degradedReasons: rss.rssWarning ? ["rss_above_threshold_5m"] : [],
+      wsState: this.paseoWs.getState(),
+      cursors: {},
+      mirrorLagMs: this.mirrorLagMs,
+      lastSyncAt: this.lastSyncAt,
+      lastError: this.lastError,
+    };
   }
 
   buildHealthAndHeartbeat(): { health: HealthSnapshot; heartbeat: HeartbeatPayload } {
@@ -477,9 +503,17 @@ export class AgentdSupervisor {
   }
 
   async emitHeartbeatOnce(): Promise<{ ok: boolean; health: HealthSnapshot }> {
+    // B5a: guard before touching SQLite or sending heartbeat when stopping/closed
+    if (!this.canAccessSpool()) {
+      return { ok: false, health: this.lastHealth ?? this.buildClosedFallbackHealth() };
+    }
     return this.trackInFlight(
       (async () => {
+        if (!this.canAccessSpool()) {
+          return { ok: false, health: this.lastHealth ?? this.buildClosedFallbackHealth() };
+        }
         const { health, heartbeat } = this.buildHealthAndHeartbeat();
+        this.lastHealth = health;
         writeHealthAtomic(this.healthPath, health);
         const res = await this.cloudClient.sendHeartbeat(heartbeat);
         if (!res.ok && res.status !== 404) {
@@ -491,25 +525,62 @@ export class AgentdSupervisor {
   }
 
   async runOnce(): Promise<RunOnceSummary> {
-    const outbox = this.outboxWatcher.sweep();
-    const files = this.fileWatcher.sweep();
-    const flushed = await this.flushSpoolOnce();
-    const delivered = await this.pollAndDeliverOnce();
-    const hb = await this.emitHeartbeatOnce();
+    // B5a: track entire runOnce() lifecycle in-flight and stop early between phases when stopping/closed
+    return this.trackInFlight(
+      (async () => {
+        const emptyHealth = () => this.lastHealth ?? this.buildClosedFallbackHealth();
+        if (!this.canAccessSpool()) {
+          return {
+            outboxIngested: 0,
+            journalEvents: 0,
+            reportsCaptured: 0,
+            eventsUploaded: 0,
+            reportsUploaded: 0,
+            messagesAcked: 0,
+            messagesDedupAcked: 0,
+            messagesReleasedPermanent: 0,
+            messagesReleasedTransient: 0,
+            heartbeatOk: false,
+            health: emptyHealth(),
+          };
+        }
 
-    return {
-      outboxIngested: outbox.ingested,
-      journalEvents: files.journalEvents,
-      reportsCaptured: files.reportsCaptured,
-      eventsUploaded: flushed.eventsUploaded,
-      reportsUploaded: flushed.reportsUploaded,
-      messagesAcked: delivered.messagesAcked,
-      messagesDedupAcked: delivered.messagesDedupAcked,
-      messagesReleasedPermanent: delivered.messagesReleasedPermanent,
-      messagesReleasedTransient: delivered.messagesReleasedTransient,
-      heartbeatOk: hb.ok,
-      health: hb.health,
-    };
+        const outbox = this.outboxWatcher.sweep();
+        const files = this.fileWatcher.sweep();
+
+        const flushed = this.canAccessSpool()
+          ? await this.flushSpoolOnce()
+          : { eventsUploaded: 0, reportsUploaded: 0 };
+
+        const delivered = this.canAccessSpool()
+          ? await this.pollAndDeliverOnce()
+          : {
+              revChanged: false,
+              messagesAcked: 0,
+              messagesDedupAcked: 0,
+              messagesReleasedPermanent: 0,
+              messagesReleasedTransient: 0,
+            };
+
+        const hb = this.canAccessSpool()
+          ? await this.emitHeartbeatOnce()
+          : { ok: false, health: emptyHealth() };
+
+        return {
+          outboxIngested: outbox.ingested,
+          journalEvents: files.journalEvents,
+          reportsCaptured: files.reportsCaptured,
+          eventsUploaded: flushed.eventsUploaded,
+          reportsUploaded: flushed.reportsUploaded,
+          messagesAcked: delivered.messagesAcked,
+          messagesDedupAcked: delivered.messagesDedupAcked,
+          messagesReleasedPermanent: delivered.messagesReleasedPermanent,
+          messagesReleasedTransient: delivered.messagesReleasedTransient,
+          heartbeatOk: hb.ok,
+          health: hb.health,
+        };
+      })(),
+    );
   }
 
   async start(): Promise<void> {
