@@ -169,29 +169,45 @@ function formatFrontmatterValue(value: unknown): string {
 }
 
 function stripYamlComment(raw: string): string {
-  const first = raw.search(/\S/);
-  if (first === -1) return raw;
-  let inSingle = raw[first] === "'";
-  let inDouble = raw[first] === '"';
+  let quote: 'single' | 'double' | null = null;
   let escaped = false;
-  for (let i = first + (inSingle || inDouble ? 1 : 0); i < raw.length; i++) {
+  let depth = 0;
+  let seenNonspace = false;
+
+  for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
-    if (inDouble) {
+    if (quote === 'double') {
       if (escaped) escaped = false;
       else if (ch === '\\') escaped = true;
-      else if (ch === '"') inDouble = false;
+      else if (ch === '"') quote = null;
       continue;
     }
-    if (inSingle) {
+    if (quote === 'single') {
       if (ch === "'") {
         if (raw[i + 1] === "'") i += 1;
-        else inSingle = false;
+        else quote = null;
       }
       continue;
     }
     if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
       return raw.slice(0, i).trimEnd();
     }
+    if (ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === '"' || ch === "'") {
+      let opens = !seenNonspace;
+      if (!opens && depth > 0) {
+        for (let j = i - 1; j >= 0; j--) {
+          if (/\s/.test(raw[j])) continue;
+          opens = raw[j] === '[' || raw[j] === '{' || raw[j] === ',' || raw[j] === ':';
+          break;
+        }
+      }
+      if (opens) quote = ch === '"' ? 'double' : 'single';
+    }
+    if (!/\s/.test(ch)) seenNonspace = true;
   }
   return raw;
 }
@@ -305,6 +321,8 @@ function parseFrontmatterBlock(fmRaw: string): Record<string, unknown> {
 
     const items: string[] = [];
     let j = i + 1;
+    let itemIndent: number | null = null;
+    let unsupported = false;
     while (j < lines.length) {
       const itemLine = lines[j];
       const itemTrimmed = itemLine.trim();
@@ -313,12 +331,22 @@ function parseFrontmatterBlock(fmRaw: string): Record<string, unknown> {
         continue;
       }
       if (!/^\s/.test(itemLine)) break;
-      if (itemTrimmed !== '-' && !itemTrimmed.startsWith('- ')) break;
-      items.push(itemTrimmed === '-' ? '' : itemTrimmed.slice(1).trim());
-      j += 1;
+      const indent = itemLine.length - itemLine.trimStart().length;
+      if (itemTrimmed === '-' || itemTrimmed.startsWith('- ')) {
+        if (itemIndent === null) itemIndent = indent;
+        if (indent !== itemIndent) {
+          unsupported = true;
+          break;
+        }
+        items.push(itemTrimmed === '-' ? '' : itemTrimmed.slice(1).trim());
+        j += 1;
+        continue;
+      }
+      unsupported = true;
+      break;
     }
 
-    if (items.length > 0) {
+    if (!unsupported && items.length > 0) {
       frontmatter[key] = items.map((item) => (item === '' ? null : parseBlockSequenceScalar(item)));
       i = j - 1;
     } else {
