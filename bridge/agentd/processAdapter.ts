@@ -6,8 +6,18 @@ import { fileURLToPath } from "node:url";
 import { redactSecrets } from "./redact.ts";
 
 const SAFE_PROJECT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SAFE_AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SAFE_AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const SAFE_CLI_ARG = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$/;
+const SAFE_ISSUE_KEY = /^[A-Z0-9]+-[0-9]+$/;
+const SAFE_ROLE = /^(peer|lead|supervisor)$/;
+
+/**
+ * Narrow pattern matching ONLY genuine Paseo "missing/deleted agent" responses.
+ * Never matches generic ENOENT executable errors, socket missing errors, or HTTP 404 transport errors.
+ */
 const AGENT_NOT_FOUND_RE =
-  /\b(not[\s_-]*found|no\s+such\s+agent|agent_not_found|deleted|does\s+not\s+exist|unknown\s+agent|404)\b/i;
+  /(?:\bagent_not_found\b|\bagent\b[^\n]{0,80}\b(?:not[\s_-]*found|deleted|does\s+not\s+exist)\b|\bno\s+such\s+agent\b|\bunknown\s+agent\b|\bcannot\s+find\s+agent\b)/i;
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TOOLKIT_ROOT = path.resolve(MODULE_DIR, "..", "..");
@@ -22,7 +32,7 @@ export interface SpawnResult {
 
 export type SpawnRunner = (
   argv: string[],
-  options: { env: Record<string, string>; cwd?: string; timeoutMs: number },
+  options: { env: Record<string, string>; cwd?: string; timeoutMs: number; killGraceMs?: number },
 ) => Promise<SpawnResult>;
 
 export interface SendToAgentRequest {
@@ -35,7 +45,7 @@ export interface SendToAgentRequest {
 
 export type SendToAgentResult =
   | { ok: true; stdout: string }
-  | { ok: false; permanent: true; kind: "agent_not_found"; reason: string }
+  | { ok: false; permanent: true; kind: "agent_not_found" | "invalid_agent_id"; reason: string }
   | { ok: false; permanent: false; kind: "transient"; reason: string };
 
 export interface DispatchProjectRequest {
@@ -67,7 +77,23 @@ export interface ProcessAdapterOptions {
   baseEnv?: Record<string, string | undefined>;
   sendTimeoutMs?: number;
   dispatchTimeoutMs?: number;
+  killGraceMs?: number;
   spawnRunner?: SpawnRunner;
+}
+
+export function isValidAgentId(agentId: string): boolean {
+  return typeof agentId === "string" && SAFE_AGENT_ID.test(agentId);
+}
+
+export function isValidAgentName(name: string): boolean {
+  return typeof name === "string" && SAFE_AGENT_NAME.test(name);
+}
+
+export function isValidSafeCliArg(value: string): boolean {
+  if (typeof value !== "string" || value.length === 0) return false;
+  if (value.startsWith("-")) return false;
+  if (/[\x00-\x1f\x7f]/.test(value)) return false;
+  return SAFE_CLI_ARG.test(value);
 }
 
 export function resolvePaseoBin(
@@ -236,7 +262,7 @@ function parseLastJsonObject(text: string): Record<string, unknown> {
 
 export async function defaultBunSpawnRunner(
   argv: string[],
-  options: { env: Record<string, string>; cwd?: string; timeoutMs: number },
+  options: { env: Record<string, string>; cwd?: string; timeoutMs: number; killGraceMs?: number },
 ): Promise<SpawnResult> {
   if (!Array.isArray(argv) || argv.length === 0) {
     return { exitCode: 1, stdout: "", stderr: "", spawnError: "empty argv" };
@@ -260,6 +286,10 @@ export async function defaultBunSpawnRunner(
   }
 
   let timedOut = false;
+  let exited = false;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  const killGraceMs = Math.max(50, options.killGraceMs ?? 2_000);
+
   const timer = setTimeout(() => {
     timedOut = true;
     try {
@@ -267,17 +297,63 @@ export async function defaultBunSpawnRunner(
     } catch {
       // ignore
     }
+    killTimer = setTimeout(() => {
+      if (!exited) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, killGraceMs);
   }, options.timeoutMs);
 
+  const readStreamBounded = async (
+    stream: ReadableStream<Uint8Array> | number | null,
+    exitedPromise: Promise<number>,
+  ): Promise<string> => {
+    if (!stream || typeof stream === "number") return "";
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let out = "";
+    const abortRead = async () => {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore cancel error
+      }
+    };
+    const postExitGuard = exitedPromise.then(async () => {
+      if (timedOut) {
+        await new Promise((r) => setTimeout(r, 150));
+        await abortRead();
+      }
+    });
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        if (chunk.value) out += decoder.decode(chunk.value, { stream: true });
+      }
+      out += decoder.decode();
+    } catch {
+      // stream cancelled after timeout exit
+    } finally {
+      reader.releaseLock();
+      void postExitGuard;
+    }
+    return out;
+  };
+
   try {
+    const exitPromise = proc.exited.then((code) => {
+      exited = true;
+      return code;
+    });
     const [stdout, stderr, exitCode] = await Promise.all([
-      proc.stdout && typeof proc.stdout !== "number"
-        ? new Response(proc.stdout).text()
-        : Promise.resolve(""),
-      proc.stderr && typeof proc.stderr !== "number"
-        ? new Response(proc.stderr).text()
-        : Promise.resolve(""),
-      proc.exited,
+      readStreamBounded(proc.stdout, exitPromise),
+      readStreamBounded(proc.stderr, exitPromise),
+      exitPromise,
     ]);
     return {
       exitCode: timedOut ? 124 : exitCode,
@@ -287,6 +363,7 @@ export async function defaultBunSpawnRunner(
     };
   } finally {
     clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
   }
 }
 
@@ -300,6 +377,7 @@ export class ProcessAdapter {
   private readonly baseEnv: Record<string, string | undefined>;
   private readonly sendTimeoutMs: number;
   private readonly dispatchTimeoutMs: number;
+  private readonly killGraceMs: number;
   private readonly spawnRunner: SpawnRunner;
 
   constructor(options: ProcessAdapterOptions) {
@@ -312,14 +390,26 @@ export class ProcessAdapter {
     this.knownSecrets = options.knownSecrets ?? [];
     this.sendTimeoutMs = options.sendTimeoutMs ?? 30_000;
     this.dispatchTimeoutMs = options.dispatchTimeoutMs ?? 120_000;
+    this.killGraceMs = options.killGraceMs ?? 2_000;
     this.spawnRunner = options.spawnRunner ?? defaultBunSpawnRunner;
   }
 
-  private redact(text: string): string {
-    return redactSecrets(text, this.knownSecrets);
+  private redact(text: string, extraSecrets: readonly string[] = []): string {
+    const secrets = extraSecrets.length > 0 ? [...this.knownSecrets, ...extraSecrets] : this.knownSecrets;
+    return redactSecrets(text, secrets);
   }
 
   async sendToAgent(req: SendToAgentRequest): Promise<SendToAgentResult> {
+    // B2: strictly validate agentId before any temp file or process spawn (blocks flag/cmd injection)
+    if (!isValidAgentId(req.agentId)) {
+      return {
+        ok: false,
+        permanent: true,
+        kind: "invalid_agent_id",
+        reason: "invalid_agent_id",
+      };
+    }
+
     const tmpDir = path.join(this.slpHome, "agentd", "tmp");
     fs.mkdirSync(tmpDir, { recursive: true });
     const safeId = req.messageId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
@@ -345,21 +435,42 @@ export class ProcessAdapter {
         keyEnv: this.keyEnv,
       });
 
-      const res = await this.spawnRunner(argv, { env, timeoutMs: this.sendTimeoutMs });
+      const res = await this.spawnRunner(argv, {
+        env,
+        timeoutMs: this.sendTimeoutMs,
+        killGraceMs: this.killGraceMs,
+      });
+
       if (res.exitCode === 0 && !res.spawnError && !res.timedOut) {
         return { ok: true, stdout: this.redact(res.stdout).slice(0, 1000) };
       }
 
-      const combined = this.redact(
-        [res.spawnError, res.stderr, res.stdout].filter(Boolean).join(" ").trim(),
-      ).slice(0, 500);
+      // B1: timedOut or spawnError (ENOENT, missing executable/socket, etc.) are ALWAYS transient!
+      if (res.timedOut) {
+        return {
+          ok: false,
+          permanent: false,
+          kind: "transient",
+          reason: "paseo_send_timeout",
+        };
+      }
+      if (res.spawnError) {
+        return {
+          ok: false,
+          permanent: false,
+          kind: "transient",
+          reason: this.redact(res.spawnError).slice(0, 500) || "paseo_spawn_error",
+        };
+      }
 
-      if (AGENT_NOT_FOUND_RE.test(combined)) {
+      const processOutput = this.redact([res.stderr, res.stdout].filter(Boolean).join(" ").trim()).slice(0, 500);
+
+      if (AGENT_NOT_FOUND_RE.test(processOutput)) {
         return {
           ok: false,
           permanent: true,
           kind: "agent_not_found",
-          reason: combined || "agent_not_found",
+          reason: processOutput || "agent_not_found",
         };
       }
 
@@ -367,7 +478,7 @@ export class ProcessAdapter {
         ok: false,
         permanent: false,
         kind: "transient",
-        reason: res.timedOut ? "paseo_send_timeout" : combined || `paseo send exited with ${res.exitCode}`,
+        reason: processOutput || `paseo send exited with ${res.exitCode}`,
       };
     } finally {
       try {
@@ -379,9 +490,31 @@ export class ProcessAdapter {
   }
 
   async dispatchProject(req: DispatchProjectRequest): Promise<DispatchProjectResult> {
+    const extraSecrets = req.sessionToken ? [req.sessionToken] : [];
+
     const allow = validateProjectAllowlist(this.slpHome, req.project);
     if (!allow.ok) {
       return { ok: false, permanent: true, reason: allow.reason };
+    }
+
+    // B2: strictly validate all CLI parameters before touching disk or spawning (guards Linux/macOS & Windows PowerShell)
+    if (req.role !== undefined && !SAFE_ROLE.test(req.role)) {
+      return { ok: false, permanent: true, reason: "invalid_dispatch_arg:role" };
+    }
+    if (req.name !== undefined && !isValidAgentName(req.name)) {
+      return { ok: false, permanent: true, reason: "invalid_dispatch_arg:name" };
+    }
+    if (req.origin !== undefined && !isValidSafeCliArg(req.origin)) {
+      return { ok: false, permanent: true, reason: "invalid_dispatch_arg:origin" };
+    }
+    if (req.taskId !== undefined && !isValidSafeCliArg(req.taskId)) {
+      return { ok: false, permanent: true, reason: "invalid_dispatch_arg:taskId" };
+    }
+    if (req.issueKey !== undefined && !SAFE_ISSUE_KEY.test(req.issueKey)) {
+      return { ok: false, permanent: true, reason: "invalid_dispatch_arg:issueKey" };
+    }
+    if (req.parentAgentId !== undefined && !isValidAgentId(req.parentAgentId)) {
+      return { ok: false, permanent: true, reason: "invalid_dispatch_arg:parentAgentId" };
     }
 
     const inboxDir = path.join(this.slpHome, "projects", req.project, "inbox");
@@ -393,21 +526,11 @@ export class ProcessAdapter {
     fs.writeFileSync(assignmentFile, assignmentContent, "utf8");
 
     const slpArgs: string[] = ["run", req.project, assignmentFile, "--json"];
-    if (req.role && /^(peer|lead|supervisor)$/.test(req.role)) {
-      slpArgs.push("--role", req.role);
-    }
-    if (req.name && /^[a-z0-9-]+$/.test(req.name)) {
-      slpArgs.push("--name", req.name);
-    }
-    if (req.origin && req.origin.trim()) {
-      slpArgs.push("--origin", req.origin.trim());
-    }
-    if (req.taskId && req.taskId.trim()) {
-      slpArgs.push("--task-id", req.taskId.trim());
-    }
-    if (req.issueKey && /^[A-Z0-9]+-[0-9]+$/.test(req.issueKey.trim())) {
-      slpArgs.push("--issue-key", req.issueKey.trim());
-    }
+    if (req.role) slpArgs.push("--role", req.role);
+    if (req.name) slpArgs.push("--name", req.name);
+    if (req.origin) slpArgs.push("--origin", req.origin);
+    if (req.taskId) slpArgs.push("--task-id", req.taskId);
+    if (req.issueKey) slpArgs.push("--issue-key", req.issueKey);
 
     const argv = buildSlpSpawnArgv(this.slpScript, slpArgs, this.platform);
     const env = sanitizeChildEnv(this.baseEnv, {
@@ -418,15 +541,22 @@ export class ProcessAdapter {
       reportPath: req.reportPath,
     });
 
-    const res = await this.spawnRunner(argv, { env, timeoutMs: this.dispatchTimeoutMs });
+    const res = await this.spawnRunner(argv, {
+      env,
+      timeoutMs: this.dispatchTimeoutMs,
+      killGraceMs: this.killGraceMs,
+    });
     if (res.exitCode !== 0 || res.spawnError || res.timedOut) {
       const detail = this.redact(
         [res.spawnError, res.stderr, res.stdout].filter(Boolean).join(" ").trim(),
+        extraSecrets,
       ).slice(0, 500);
       return {
         ok: false,
-        permanent: !res.timedOut,
-        reason: res.timedOut ? "dispatch_timeout" : detail || `slp run exited with ${res.exitCode}`,
+        permanent: !res.timedOut && !res.spawnError,
+        reason: res.timedOut
+          ? "dispatch_timeout"
+          : detail || `slp run exited with ${res.exitCode}`,
       };
     }
 
@@ -440,7 +570,7 @@ export class ProcessAdapter {
       agentId,
       reportPath,
       assignmentFile,
-      stdout: this.redact(res.stdout).slice(0, 1000),
+      stdout: this.redact(res.stdout, extraSecrets).slice(0, 1000),
     };
   }
 }

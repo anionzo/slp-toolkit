@@ -4,12 +4,15 @@ import { redactSecrets, redactValue } from "./redact.ts";
 import type { DurableSpool } from "./spool.ts";
 import type { HubIdentity, PluginOutboxEvent, RegistryEventPayload } from "./types.ts";
 
+export const MAX_OUTBOX_FILE_BYTES = 1024 * 1024; // 1 MiB cap per outbox JSON file
+
 export interface OutboxWatcherOptions {
   slpHome: string;
   outboxDir?: string;
   spool: DurableSpool;
   hub: HubIdentity;
   sendPaths: boolean;
+  maxFileBytes?: number;
   knownSecrets?: readonly string[];
   enableFsWatch?: boolean;
   onIngested?: (count: number) => void;
@@ -25,6 +28,15 @@ export interface OutboxSweepResult {
   deadLettered: number;
   skipped: number;
   errors: number;
+}
+
+function isContainedPath(rootReal: string, targetPath: string): boolean {
+  try {
+    const targetReal = fs.realpathSync(targetPath);
+    return targetReal === rootReal || targetReal.startsWith(rootReal + path.sep);
+  } catch {
+    return false;
+  }
 }
 
 function toIsoTimestamp(value: number | string | undefined): string | null {
@@ -104,9 +116,11 @@ export function normalizePluginOutboxEvent(
 export class OutboxWatcher {
   readonly outboxDir: string;
   private readonly slpHome: string;
+  private readonly hasCustomOutboxDir: boolean;
   private readonly spool: DurableSpool;
   private readonly hub: HubIdentity;
   private readonly sendPaths: boolean;
+  private readonly maxFileBytes: number;
   private readonly knownSecrets: readonly string[];
   private readonly enableFsWatch: boolean;
   private readonly onIngested?: (count: number) => void;
@@ -120,10 +134,12 @@ export class OutboxWatcher {
 
   constructor(options: OutboxWatcherOptions) {
     this.slpHome = options.slpHome;
+    this.hasCustomOutboxDir = Boolean(options.outboxDir);
     this.outboxDir = options.outboxDir ?? path.join(options.slpHome, "cloud", "outbox");
     this.spool = options.spool;
     this.hub = options.hub;
     this.sendPaths = options.sendPaths;
+    this.maxFileBytes = options.maxFileBytes ?? MAX_OUTBOX_FILE_BYTES;
     this.knownSecrets = options.knownSecrets ?? [];
     this.enableFsWatch = options.enableFsWatch ?? true;
     this.onIngested = options.onIngested;
@@ -174,7 +190,11 @@ export class OutboxWatcher {
     }
   }
 
-  private appendDeadLetter(fileName: string, reason: string, rawText: string): void {
+  /**
+   * Returns true ONLY when the dead-letter line was durably appended.
+   * B4: caller MUST NOT unlink the source outbox file when this returns false.
+   */
+  private appendDeadLetter(fileName: string, reason: string, rawText: string): boolean {
     try {
       const deadPath = path.join(this.slpHome, "cloud", "dead-letter.jsonl");
       fs.mkdirSync(path.dirname(deadPath), { recursive: true });
@@ -185,14 +205,18 @@ export class OutboxWatcher {
         line: redactSecrets(rawText.slice(0, 4000), this.knownSecrets),
       };
       fs.appendFileSync(deadPath, JSON.stringify(entry) + "\n", "utf8");
-    } catch {
-      // best-effort dead-letter logging
+      return true;
+    } catch (err) {
+      this.onError?.(`outbox dead-letter write failed for ${fileName}: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
     }
   }
 
   /**
    * Sweep all .json files in cloud/outbox/.
-   * Invariant (AC-23): NEVER deletes an outbox file until its event is durably committed in SQLite spool.
+   * Invariant (AC-23): NEVER deletes an outbox file until its event is durably committed in SQLite spool
+   * (or durably written to dead-letter for invalid JSON/schema).
+   * B4: Rejects symlinks, realpath escapes outside slpHome/outboxDir, and oversized files.
    */
   sweep(): OutboxSweepResult {
     const result: OutboxSweepResult = { ingested: 0, duplicates: 0, deadLettered: 0, skipped: 0, errors: 0 };
@@ -200,6 +224,39 @@ export class OutboxWatcher {
     this.sweeping = true;
 
     try {
+      let dirStat: fs.Stats;
+      try {
+        dirStat = fs.lstatSync(this.outboxDir);
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return result;
+        this.onError?.(`outbox lstat dir error: ${err instanceof Error ? err.message : String(err)}`);
+        result.errors += 1;
+        return result;
+      }
+
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+        this.onError?.("outboxDir is not a regular directory (symlink rejected)");
+        result.errors += 1;
+        return result;
+      }
+
+      let outboxReal: string;
+      try {
+        outboxReal = fs.realpathSync(this.outboxDir);
+        if (!this.hasCustomOutboxDir) {
+          const homeReal = fs.realpathSync(this.slpHome);
+          if (!isContainedPath(homeReal, outboxReal)) {
+            this.onError?.("outboxDir escapes slpHome");
+            result.errors += 1;
+            return result;
+          }
+        }
+      } catch (err) {
+        this.onError?.(`outbox realpath failed: ${err instanceof Error ? err.message : String(err)}`);
+        result.errors += 1;
+        return result;
+      }
+
       let entries: string[];
       try {
         entries = fs.readdirSync(this.outboxDir).sort();
@@ -218,9 +275,28 @@ export class OutboxWatcher {
         }
 
         const filePath = path.join(this.outboxDir, name);
-        let rawText: string;
+
+        // B4: check lstat (reject symlink) + realpath containment + size limit BEFORE reading
+        let fileStat: fs.Stats;
         try {
-          rawText = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+          fileStat = fs.lstatSync(filePath);
+        } catch (err: unknown) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+          result.errors += 1;
+          continue;
+        }
+        if (!fileStat.isFile() || fileStat.isSymbolicLink() || !isContainedPath(outboxReal, filePath)) {
+          result.skipped += 1;
+          continue;
+        }
+        if (fileStat.size === 0 || fileStat.size > this.maxFileBytes) {
+          result.skipped += 1;
+          continue;
+        }
+
+        let rawBuf: Buffer;
+        try {
+          rawBuf = fs.readFileSync(filePath);
         } catch (err: unknown) {
           if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
           result.errors += 1;
@@ -228,29 +304,45 @@ export class OutboxWatcher {
           continue;
         }
 
+        // B4: re-verify size after read to guard TOCTOU growth
+        if (rawBuf.length === 0 || rawBuf.length > this.maxFileBytes) {
+          result.skipped += 1;
+          continue;
+        }
+
+        const rawText = rawBuf.toString("utf8").replace(/^\uFEFF/, "");
+
         let parsed: unknown;
         try {
           parsed = JSON.parse(rawText);
         } catch {
-          this.appendDeadLetter(name, "invalid JSON", rawText);
-          try {
-            fs.unlinkSync(filePath);
-          } catch {
-            // ignore
+          if (this.appendDeadLetter(name, "invalid JSON", rawText)) {
+            try {
+              fs.unlinkSync(filePath);
+            } catch {
+              // ignore
+            }
+            result.deadLettered += 1;
+          } else {
+            // B4: dead-letter write failed -> keep file on disk!
+            result.errors += 1;
           }
-          result.deadLettered += 1;
           continue;
         }
 
         const normalized = normalizePluginOutboxEvent(parsed, this.hub, this.sendPaths, this.knownSecrets);
         if ("reason" in normalized) {
-          this.appendDeadLetter(name, normalized.reason, rawText);
-          try {
-            fs.unlinkSync(filePath);
-          } catch {
-            // ignore
+          if (this.appendDeadLetter(name, normalized.reason, rawText)) {
+            try {
+              fs.unlinkSync(filePath);
+            } catch {
+              // ignore
+            }
+            result.deadLettered += 1;
+          } else {
+            // B4: dead-letter write failed -> keep file on disk!
+            result.errors += 1;
           }
-          result.deadLettered += 1;
           continue;
         }
 

@@ -74,32 +74,87 @@ function toMs(v: string): string {
   return v.replace(/(\.\d{3})\d+/, "$1");
 }
 
+/**
+ * B4: Verifies targetPath is NOT a symlink, matches expected file/dir type, and its realpath stays inside rootReal.
+ */
+export function isContainedNoSymlink(
+  rootReal: string,
+  targetPath: string,
+  expectType: "file" | "dir",
+): { ok: true; stat: fs.Stats; realPath: string } | { ok: false } {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch {
+    return { ok: false };
+  }
+  if (stat.isSymbolicLink()) return { ok: false };
+  if (expectType === "file" && !stat.isFile()) return { ok: false };
+  if (expectType === "dir" && !stat.isDirectory()) return { ok: false };
+
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(targetPath);
+  } catch {
+    return { ok: false };
+  }
+  if (realPath !== rootReal && !realPath.startsWith(rootReal + path.sep)) {
+    return { ok: false };
+  }
+  return { ok: true, stat, realPath };
+}
+
+/**
+ * B4: Delta reader using positional fs.readSync from `offset` so large sessions.jsonl files
+ * are NEVER re-read from byte 0 on every sweep (protects NFR-1 RSS <= 80 MB budget).
+ */
 export function readNewCompleteLines(
   filePath: string,
   offset: number,
-): { lines: Array<{ text: string; end: number }>; nextOffset: number } {
-  const buf = fs.readFileSync(filePath);
-  let effectiveOffset = offset;
-  if (!Number.isFinite(effectiveOffset) || effectiveOffset < 0 || effectiveOffset > buf.length) {
-    effectiveOffset = 0;
-  }
-  const lines: Array<{ text: string; end: number }> = [];
-  let start = effectiveOffset;
-  let lastEnd = effectiveOffset;
+): { lines: Array<{ text: string; end: number }>; nextOffset: number; bytesRead: number } {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    const fileSize = stat.size;
+    let effectiveOffset = offset;
+    if (!Number.isFinite(effectiveOffset) || effectiveOffset < 0 || effectiveOffset > fileSize) {
+      effectiveOffset = 0;
+    }
 
-  for (let i = effectiveOffset; i < buf.length; i++) {
-    if (buf[i] !== 0x0a) continue;
-    const text = buf
-      .subarray(start, i)
-      .toString("utf8")
-      .replace(/^\uFEFF/, "")
-      .replace(/\r$/, "");
-    lastEnd = i + 1;
-    lines.push({ text, end: lastEnd });
-    start = lastEnd;
-  }
+    const toRead = fileSize - effectiveOffset;
+    if (toRead <= 0) {
+      return { lines: [], nextOffset: effectiveOffset, bytesRead: 0 };
+    }
 
-  return { lines, nextOffset: lastEnd };
+    const buf = Buffer.allocUnsafe(toRead);
+    let totalRead = 0;
+    while (totalRead < toRead) {
+      const n = fs.readSync(fd, buf, totalRead, toRead - totalRead, effectiveOffset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+
+    const slice = totalRead === toRead ? buf : buf.subarray(0, totalRead);
+    const lines: Array<{ text: string; end: number }> = [];
+    let start = 0;
+    let lastEnd = effectiveOffset;
+
+    for (let i = 0; i < slice.length; i++) {
+      if (slice[i] !== 0x0a) continue;
+      const text = slice
+        .subarray(start, i)
+        .toString("utf8")
+        .replace(/^\uFEFF/, "")
+        .replace(/\r$/, "");
+      lastEnd = effectiveOffset + i + 1;
+      lines.push({ text, end: lastEnd });
+      start = i + 1;
+    }
+
+    return { lines, nextOffset: lastEnd, bytesRead: totalRead };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function parseJournalLine(
@@ -170,7 +225,9 @@ export class SlpFileWatcher {
   private readonly nowMs: () => number;
 
   private readonly sessionIndex = new Map<string, SessionIndexEntry>();
+  private readonly supervisorProjects = new Map<string, Set<string>>();
   private readonly watchers = new Map<string, fs.FSWatcher>();
+  private sessionIndexInitialized = false;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private sweeping = false;
 
@@ -214,26 +271,37 @@ export class SlpFileWatcher {
     return this.sessionIndex;
   }
 
+  private resolveHomeReal(): string | null {
+    try {
+      return fs.realpathSync(this.slpHome);
+    } catch {
+      return null;
+    }
+  }
+
   private projectsDir(): string {
     return path.join(this.slpHome, "projects");
   }
 
-  private listProjectNames(): string[] {
+  private listProjectNames(homeReal: string): string[] {
     const dir = this.projectsDir();
+    const check = isContainedNoSymlink(homeReal, dir, "dir");
+    if (!check.ok) return [];
     try {
       return fs
         .readdirSync(dir, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
+        .filter((d) => d.isDirectory() && !d.isSymbolicLink())
         .map((d) => d.name)
+        .filter((name) => isContainedNoSymlink(homeReal, path.join(dir, name), "dir").ok)
         .sort();
     } catch {
       return [];
     }
   }
 
-  private watchDirectory(dirPath: string): void {
+  private watchDirectory(homeReal: string, dirPath: string): void {
     if (!this.enableFsWatch || this.watchers.has(dirPath)) return;
-    if (!fs.existsSync(dirPath)) return;
+    if (!isContainedNoSymlink(homeReal, dirPath, "dir").ok) return;
     try {
       const w = fs.watch(dirPath, () => {
         this.scheduleSweep();
@@ -247,18 +315,16 @@ export class SlpFileWatcher {
     }
   }
 
-  private refreshWatchers(): void {
+  private refreshWatchers(homeReal?: string): void {
+    const resolved = homeReal ?? this.resolveHomeReal();
+    if (!resolved) return;
     const pDir = this.projectsDir();
-    if (fs.existsSync(pDir)) {
-      this.watchDirectory(pDir);
-    }
-    for (const project of this.listProjectNames()) {
+    this.watchDirectory(resolved, pDir);
+    for (const project of this.listProjectNames(resolved)) {
       const projPath = path.join(pDir, project);
-      this.watchDirectory(projPath);
+      this.watchDirectory(resolved, projPath);
       const inboxPath = path.join(projPath, "inbox");
-      if (fs.existsSync(inboxPath)) {
-        this.watchDirectory(inboxPath);
-      }
+      this.watchDirectory(resolved, inboxPath);
     }
   }
 
@@ -276,10 +342,23 @@ export class SlpFileWatcher {
   private updateSessionIndexFromRaw(project: string, raw: Record<string, unknown>): void {
     const agentId = typeof raw.agentId === "string" ? raw.agentId.trim() : "";
     if (!agentId) return;
+    const rawProject = typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : "";
+    const effectiveProject = rawProject || project;
+
+    // B4: maintain multi-project supervisor membership incrementally (no full re-reads per sweep!)
+    if (raw.role === "supervisor" && effectiveProject) {
+      let set = this.supervisorProjects.get(agentId);
+      if (!set) {
+        set = new Set<string>();
+        this.supervisorProjects.set(agentId, set);
+      }
+      set.add(effectiveProject);
+    }
+
     const prev = this.sessionIndex.get(agentId);
     const next: SessionIndexEntry = {
       agentId,
-      project: typeof raw.project === "string" && raw.project.trim() ? raw.project.trim() : prev?.project || project,
+      project: rawProject || prev?.project || project,
       role: typeof raw.role === "string" && raw.role.trim() ? raw.role.trim() : prev?.role,
       name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : prev?.name,
       task: typeof raw.task === "string" && raw.task.trim() ? raw.task.trim() : prev?.task,
@@ -295,11 +374,26 @@ export class SlpFileWatcher {
     this.sessionIndex.set(agentId, next);
   }
 
-  private rebuildSessionIndexFromDisk(): void {
+  private getMultiProjectSupervisors(): Set<string> {
+    const multi = new Set<string>();
+    for (const [agentId, projects] of this.supervisorProjects) {
+      if (projects.size > 1) multi.add(agentId);
+    }
+    return multi;
+  }
+
+  /**
+   * One-time startup scan to hydrate sessionIndex and supervisorProjects from existing sessions.jsonl files.
+   * M1: also called lazily on the first sweep() so `--once` mode always has full session/issue linkage.
+   */
+  rebuildSessionIndexFromDisk(): void {
+    this.sessionIndexInitialized = true;
+    const homeReal = this.resolveHomeReal();
+    if (!homeReal) return;
     const pDir = this.projectsDir();
-    for (const project of this.listProjectNames()) {
+    for (const project of this.listProjectNames(homeReal)) {
       const file = path.join(pDir, project, "sessions.jsonl");
-      if (!fs.existsSync(file)) continue;
+      if (!isContainedNoSymlink(homeReal, file, "file").ok) continue;
       let text: string;
       try {
         text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
@@ -318,41 +412,6 @@ export class SlpFileWatcher {
         }
       }
     }
-  }
-
-  private findMultiProjectSupervisors(projects: readonly string[]): Set<string> {
-    const pDir = this.projectsDir();
-    const byAgent = new Map<string, Set<string>>();
-    for (const project of projects) {
-      const file = path.join(pDir, project, "sessions.jsonl");
-      if (!fs.existsSync(file)) continue;
-      let text: string;
-      try {
-        text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
-      } catch {
-        continue;
-      }
-      for (const line of text.split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const raw = JSON.parse(line) as Record<string, unknown>;
-          if (raw?.role !== "supervisor" || typeof raw.agentId !== "string" || typeof raw.project !== "string") {
-            continue;
-          }
-          if (!raw.project.trim()) continue;
-          const set = byAgent.get(raw.agentId) ?? new Set<string>();
-          set.add(raw.project.trim());
-          byAgent.set(raw.agentId, set);
-        } catch {
-          // ignore
-        }
-      }
-    }
-    const multi = new Set<string>();
-    for (const [agentId, set] of byAgent) {
-      if (set.size > 1) multi.add(agentId);
-    }
-    return multi;
   }
 
   private findSessionForReport(project: string, filePath: string, fileName: string): SessionIndexEntry | undefined {
@@ -402,23 +461,39 @@ export class SlpFileWatcher {
     this.sweeping = true;
 
     try {
-      const projects = this.listProjectNames();
-      if (this.enableFsWatch) this.refreshWatchers();
+      // M1: ensure sessionIndex & supervisorProjects are populated even when called via --once without start()
+      if (!this.sessionIndexInitialized) {
+        this.rebuildSessionIndexFromDisk();
+      }
 
-      const multiSupervisors = this.findMultiProjectSupervisors(projects);
+      const homeReal = this.resolveHomeReal();
+      if (!homeReal) return result;
+
+      const projects = this.listProjectNames(homeReal);
+      if (this.enableFsWatch) this.refreshWatchers(homeReal);
+
       const pDir = this.projectsDir();
 
-      // 1. Sweep sessions.jsonl files with durable byte offsets
+      // 1. Sweep sessions.jsonl files using delta positional reads (never re-reading from byte 0)
+      const pendingJournals: Array<{
+        project: string;
+        relPath: string;
+        cursorKey: string;
+        lines: Array<{ text: string; end: number }>;
+        nextOffset: number;
+      }> = [];
+
       for (const project of projects) {
         const relPath = path.posix.join("projects", project, "sessions.jsonl");
         const fullPath = path.join(pDir, project, "sessions.jsonl");
-        if (!fs.existsSync(fullPath)) continue;
+        // B4: reject symlink or escaped sessions.jsonl
+        if (!isContainedNoSymlink(homeReal, fullPath, "file").ok) continue;
 
         const cursorKey = `sessions:${relPath}`;
         const prevCursorRaw = this.spool.getCursor(cursorKey);
         const prevOffset = prevCursorRaw ? Number(prevCursorRaw) : 0;
 
-        let readRes: { lines: Array<{ text: string; end: number }>; nextOffset: number };
+        let readRes: { lines: Array<{ text: string; end: number }>; nextOffset: number; bytesRead: number };
         try {
           readRes = readNewCompleteLines(fullPath, prevOffset);
         } catch (err) {
@@ -428,13 +503,9 @@ export class SlpFileWatcher {
 
         if (readRes.lines.length === 0) continue;
 
-        const toEnqueue: SpoolEnqueueInput[] = [];
-        const now = this.nowMs();
-
+        // First update sessionIndex & supervisorProjects incrementally from the new delta lines
         for (const item of readRes.lines) {
           if (!item.text.trim()) continue;
-
-          // Update session index before parsing so inbox reports in the same sweep see new sessions
           try {
             const rawObj = JSON.parse(item.text) as Record<string, unknown>;
             if (rawObj && typeof rawObj === "object" && !Array.isArray(rawObj)) {
@@ -443,7 +514,24 @@ export class SlpFileWatcher {
           } catch {
             // handled by parseJournalLine below
           }
+        }
 
+        pendingJournals.push({
+          project,
+          relPath,
+          cursorKey,
+          lines: readRes.lines,
+          nextOffset: readRes.nextOffset,
+        });
+      }
+
+      const multiSupervisors = this.getMultiProjectSupervisors();
+      for (const journal of pendingJournals) {
+        const toEnqueue: SpoolEnqueueInput[] = [];
+        const now = this.nowMs();
+
+        for (const item of journal.lines) {
+          if (!item.text.trim()) continue;
           const parsed = parseJournalLine(
             item.text,
             this.hub.hubId,
@@ -453,11 +541,11 @@ export class SlpFileWatcher {
           );
           if ("reason" in parsed) {
             result.journalRejected += 1;
-            this.appendDeadLetter(relPath, `journal: ${parsed.reason}`, item.text);
+            this.appendDeadLetter(journal.relPath, `journal: ${parsed.reason}`, item.text);
             continue;
           }
 
-          const dedupKey = `journal:${sha256Hex(`${relPath}\n${item.text}`)}`;
+          const dedupKey = `journal:${sha256Hex(`${journal.relPath}\n${item.text}`)}`;
           toEnqueue.push({
             kind: "registry_event",
             dedupKey,
@@ -469,8 +557,8 @@ export class SlpFileWatcher {
 
         // Atomic commit of both events and updated cursor offset
         const committed = this.spool.enqueueEventsWithCursor(
-          cursorKey,
-          String(readRes.nextOffset),
+          journal.cursorKey,
+          String(journal.nextOffset),
           toEnqueue,
           now,
         );
@@ -481,7 +569,9 @@ export class SlpFileWatcher {
       // 2. Sweep projects/*/inbox/ for valid 6-section SLP reports
       for (const project of projects) {
         const inboxDir = path.join(pDir, project, "inbox");
-        if (!fs.existsSync(inboxDir)) continue;
+        // B4: verify inboxDir is not a symlink and stays contained inside slpHome
+        const inboxCheck = isContainedNoSymlink(homeReal, inboxDir, "dir");
+        if (!inboxCheck.ok) continue;
 
         let files: string[];
         try {
@@ -498,17 +588,13 @@ export class SlpFileWatcher {
           }
 
           const fullPath = path.join(inboxDir, fileName);
-          let stat: fs.Stats;
-          try {
-            stat = fs.lstatSync(fullPath);
-          } catch {
-            continue;
-          }
-          if (!stat.isFile() || stat.isSymbolicLink()) {
+          // B4: lstat (reject symlink) + realpath containment inside inboxReal (and thus slpHome)
+          const fileCheck = isContainedNoSymlink(inboxCheck.realPath, fullPath, "file");
+          if (!fileCheck.ok) {
             result.reportsSkipped += 1;
             continue;
           }
-          if (stat.size === 0 || stat.size > this.maxReportBytes) {
+          if (fileCheck.stat.size === 0 || fileCheck.stat.size > this.maxReportBytes) {
             result.reportsSkipped += 1;
             continue;
           }
@@ -518,6 +604,12 @@ export class SlpFileWatcher {
             rawBuf = fs.readFileSync(fullPath);
           } catch (err) {
             this.onError?.(`read report ${fileName}: ${err instanceof Error ? err.message : String(err)}`);
+            continue;
+          }
+
+          // B4: re-check actual read length against maxReportBytes to prevent TOCTOU growth bypass
+          if (rawBuf.length === 0 || rawBuf.length > this.maxReportBytes) {
+            result.reportsSkipped += 1;
             continue;
           }
 
@@ -537,7 +629,7 @@ export class SlpFileWatcher {
 
           const fileSha256 = sha256Hex(rawBuf);
           const relPath = path.posix.join("projects", project, "inbox", fileName);
-          const uploadDedupKey = sha256Hex(`${relPath}|${stat.size}|${fileSha256}`);
+          const uploadDedupKey = sha256Hex(`${relPath}|${rawBuf.length}|${fileSha256}`);
 
           if (this.spool.hasReportUpload(uploadDedupKey)) {
             result.reportsDuplicate += 1;
@@ -573,7 +665,7 @@ export class SlpFileWatcher {
               agentName: linked?.name,
               reportPath: this.sendPaths ? fullPath : relPath,
               fileSha256,
-              fileSize: stat.size,
+              fileSize: rawBuf.length,
             },
             structuredPayload: {
               reportPath: this.sendPaths ? fullPath : relPath,
@@ -592,7 +684,7 @@ export class SlpFileWatcher {
             {
               dedupKey: uploadDedupKey,
               path: relPath,
-              size: stat.size,
+              size: rawBuf.length,
               sha256: fileSha256,
               uploadedAt: now,
             },

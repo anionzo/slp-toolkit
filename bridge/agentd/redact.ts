@@ -13,17 +13,47 @@ const PEM_PRIVATE_KEY_RE =
 
 const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 
+const BASIC_AUTH_RE = /\b(Authorization\s*[:=]\s*["']?Basic\s+|Basic\s+)[A-Za-z0-9+/=]{8,}/gi;
+
+const URL_CREDENTIALS_RE =
+  /\b((?:https?|wss?|ftp|postgres(?:ql)?|mysql|redis|amqp):\/\/)([^:@/\s"'<>]{1,128}):([^@/\s"'<>]{1,256})@/gi;
+
+const X_API_KEY_ESCAPED_JSON_RE =
+  /(\\"x-api-key\\"\s*:\s*\\")((?:\\\\.|[^"\\]){4,})(\\")/gi;
+
 const X_API_KEY_HEADER_RE =
   /((?:["']?x-api-key["']?)\s*[:=]\s*["']?)([A-Za-z0-9._~+/=-]{6,})(["']?)/gi;
 
 const PREFIXED_TOKEN_RE =
-  /\b(?:itsap_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b/g;
+  /\b(?:itsap_[A-Za-z0-9_-]{8,}|pro_slp_[A-Za-z0-9._-]{6,}|slps_[A-Za-z0-9._-]{6,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b/g;
 
-const ASSIGNMENT_SECRET_RE =
-  /\b([A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?token|private[_-]?key|client[_-]?secret)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(["']?)([^\s"',;}\])]{4,})(\3)/gi;
+const SECRET_KEY_PATTERN =
+  "[A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?token|private[_-]?key|client[_-]?secret)[A-Za-z0-9_.-]*";
+
+// Escaped JSON: \"password\":\"secret\" or \"api_key\": \"secret\"
+const ESCAPED_JSON_SECRET_RE = new RegExp(
+  `(\\\\"${SECRET_KEY_PATTERN}\\\\"\\s*:\\s*\\\\")((?:\\\\\\\\.|[^"\\\\]){1,})(\\\\")`,
+  "gi",
+);
+
+// Quoted JSON / JS object: "password": "secret" or 'api_key': 'secret'
+const QUOTED_JSON_SECRET_RE = new RegExp(
+  `(["'])(${SECRET_KEY_PATTERN})\\1(\\s*:\\s*)(["'])((?:\\\\.|[^"'\\\\]){1,})\\4`,
+  "gi",
+);
+
+// Plain key=value or key: value assignments (env, YAML, logs)
+const ASSIGNMENT_SECRET_RE = new RegExp(
+  `\\b(${SECRET_KEY_PATTERN})(\\s*[:=]\\s*)(["']?)([^\\s"',;}\\]\\)]{4,})(\\3)`,
+  "gi",
+);
 
 export function sha256Hex(input: string | Uint8Array): string {
   return crypto.createHash("sha256").update(input).digest("hex");
+}
+
+function isAlreadyRedacted(val: string): boolean {
+  return val === "[REDACTED]" || val === "[REDACTED_PRIVATE_KEY]";
 }
 
 export function redactSecrets(input: string, knownSecrets: readonly string[] = []): string {
@@ -51,20 +81,46 @@ export function redactSecrets(input: string, knownSecrets: readonly string[] = [
   // 2. PEM private key blocks
   text = text.replace(PEM_PRIVATE_KEY_RE, "[REDACTED_PRIVATE_KEY]");
 
-  // 3. Bearer tokens
-  text = text.replace(BEARER_RE, "$1[REDACTED]");
+  // 3. URL embedded credentials (https://user:pass@host)
+  text = text.replace(URL_CREDENTIALS_RE, (_m, scheme: string, user: string, pass: string) => {
+    if (isAlreadyRedacted(pass)) return `${scheme}${user}:${pass}@`;
+    return `${scheme}${user}:[REDACTED]@`;
+  });
 
-  // 4. x-api-key headers / JSON entries
+  // 4. Bearer & Basic auth headers
+  text = text.replace(BEARER_RE, "$1[REDACTED]");
+  text = text.replace(BASIC_AUTH_RE, "$1[REDACTED]");
+
+  // 5. x-api-key headers / JSON / escaped JSON entries
+  text = text.replace(X_API_KEY_ESCAPED_JSON_RE, (_m, pre: string, val: string, suf: string) => {
+    if (isAlreadyRedacted(val)) return `${pre}${val}${suf}`;
+    return `${pre}[REDACTED]${suf}`;
+  });
   text = text.replace(X_API_KEY_HEADER_RE, "$1[REDACTED]$3");
 
-  // 5. Known API key prefixes (itsap_*, sk-*, ghp_*, github_pat_*, AKIA*)
+  // 6. Known API key & SLP session token prefixes (itsap_*, pro_slp_*, slps_*, sk-*, ghp_*, github_pat_*, AKIA*)
   text = text.replace(PREFIXED_TOKEN_RE, "[REDACTED]");
 
-  // 6. Generic password / secret / token assignments
+  // 7. Escaped JSON secret fields (e.g. {\"api_key\":\"...\"})
+  text = text.replace(ESCAPED_JSON_SECRET_RE, (_m, pre: string, val: string, suf: string) => {
+    if (isAlreadyRedacted(val)) return `${pre}${val}${suf}`;
+    return `${pre}[REDACTED]${suf}`;
+  });
+
+  // 8. Quoted JSON / object secret fields (e.g. {"password":"..."}, {"api_key":"..."})
+  text = text.replace(
+    QUOTED_JSON_SECRET_RE,
+    (_m, kq: string, key: string, sep: string, vq: string, val: string) => {
+      if (isAlreadyRedacted(val)) return `${kq}${key}${kq}${sep}${vq}${val}${vq}`;
+      return `${kq}${key}${kq}${sep}${vq}[REDACTED]${vq}`;
+    },
+  );
+
+  // 9. Generic password / secret / token assignments (env, YAML, logs)
   text = text.replace(
     ASSIGNMENT_SECRET_RE,
     (_m, key: string, sep: string, quote: string, val: string) => {
-      if (val === "[REDACTED]" || val === "[REDACTED_PRIVATE_KEY]") {
+      if (isAlreadyRedacted(val)) {
         return `${key}${sep}${quote}${val}${quote}`;
       }
       return `${key}${sep}${quote}[REDACTED]${quote}`;

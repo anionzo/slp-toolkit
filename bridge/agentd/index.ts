@@ -168,6 +168,8 @@ async function main(): Promise<void> {
     config.enableWs = false;
     const supervisor = new AgentdSupervisor({ config, hub, registerSignals: false });
     try {
+      // M1: hydrate sessionIndex from existing sessions.jsonl before sweeping inbox reports
+      supervisor.fileWatcher.rebuildSessionIndexFromDisk();
       await supervisor.cloudClient.upsertHub(hub, config.sendPaths);
       const summary = await supervisor.runOnce();
       if (args.json) {
@@ -178,7 +180,7 @@ async function main(): Promise<void> {
         );
       }
     } finally {
-      supervisor.spool.close();
+      await supervisor.stop();
     }
     return;
   }

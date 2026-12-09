@@ -33,12 +33,19 @@ export function computeBackoffMs(attempt: number, randomFn: () => number = Math.
   return Math.max(100, Math.round(base * jitterFactor));
 }
 
+function estimateRowBytes(payloadJson: string, dedupKey: string): number {
+  return Buffer.byteLength(payloadJson, "utf8") + Buffer.byteLength(dedupKey, "utf8") + 128;
+}
+
 export class DurableSpool {
   readonly dbPath: string;
   readonly maxBytes: number;
   private readonly db: Database;
   private readonly nowMs: () => number;
   private closed = false;
+  private approxTotalBytes = 0;
+  private approxUnackedBytes = 0;
+  private opsSinceCheckpoint = 0;
 
   constructor(options: SpoolOptions) {
     this.dbPath = options.dbPath;
@@ -50,10 +57,13 @@ export class DurableSpool {
     }
 
     this.db = new Database(this.dbPath, { create: true, strict: false });
+    // M2: enable incremental auto_vacuum before schema creation on new databases
+    this.db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = FULL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.initSchema();
+    this.syncByteCounters();
   }
 
   private initSchema(): void {
@@ -68,11 +78,12 @@ export class DurableSpool {
         attempts INTEGER NOT NULL DEFAULT 0,
         next_attempt_at INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
-        acked_at INTEGER
+        acked_at INTEGER,
+        corrupted INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_outbound_events_ready
-        ON outbound_events (acked_at, kind, next_attempt_at, priority DESC, id ASC);
+        ON outbound_events (acked_at, corrupted, kind, next_attempt_at, priority DESC, id ASC);
 
       CREATE INDEX IF NOT EXISTS idx_outbound_events_evict
         ON outbound_events (acked_at, priority ASC, created_at ASC, id ASC);
@@ -103,15 +114,47 @@ export class DurableSpool {
         updated_at INTEGER NOT NULL
       );
     `);
+
+    // Upgrade older spool DBs created before the `corrupted` quarantine column existed
+    const cols = this.db.query("PRAGMA table_info(outbound_events)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "corrupted")) {
+      this.db.exec("ALTER TABLE outbound_events ADD COLUMN corrupted INTEGER NOT NULL DEFAULT 0;");
+    }
+  }
+
+  private syncByteCounters(): void {
+    this.approxTotalBytes = this.computePayloadBytes();
+    this.approxUnackedBytes = this.computeUnackedPayloadBytes();
+  }
+
+  private maybeCheckpoint(force = false): void {
+    this.opsSinceCheckpoint += 1;
+    if (!force && this.opsSinceCheckpoint < 200) return;
+    this.opsSinceCheckpoint = 0;
+    try {
+      this.db.exec("PRAGMA incremental_vacuum(64);");
+      this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+    } catch {
+      // best-effort maintenance
+    }
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // best effort on close
+    }
     this.db.close(false);
   }
 
-  private insertOutboundRaw(input: SpoolEnqueueInput): { inserted: boolean; id: number | null } {
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  private insertOutboundRaw(input: SpoolEnqueueInput): { inserted: boolean; id: number | null; rowBytes: number } {
     const now = input.nowMs ?? this.nowMs();
     const payloadJson = JSON.stringify(input.payload);
     const payloadSha256 = sha256Hex(payloadJson);
@@ -119,23 +162,43 @@ export class DurableSpool {
 
     const stmt = this.db.query(
       `INSERT OR IGNORE INTO outbound_events
-         (kind, dedup_key, payload_json, payload_sha256, priority, attempts, next_attempt_at, created_at, acked_at)
-       VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL)`,
+         (kind, dedup_key, payload_json, payload_sha256, priority, attempts, next_attempt_at, created_at, acked_at, corrupted)
+       VALUES (?, ?, ?, ?, ?, 0, 0, ?, NULL, 0)`,
     );
     const result = stmt.run(input.kind, input.dedupKey, payloadJson, payloadSha256, priority, now);
     const inserted = Number(result.changes) > 0;
     const id = inserted ? Number(result.lastInsertRowid) : null;
-    return { inserted, id };
+    const rowBytes = inserted ? estimateRowBytes(payloadJson, input.dedupKey) : 0;
+    return { inserted, id, rowBytes };
   }
 
   enqueueEvent(input: SpoolEnqueueInput): { inserted: boolean; id: number | null; degraded: boolean } {
-    let outcome: { inserted: boolean; id: number | null } = { inserted: false, id: null };
+    let outcome: { inserted: boolean; id: number | null; rowBytes: number } = {
+      inserted: false,
+      id: null,
+      rowBytes: 0,
+    };
     const tx = this.db.transaction(() => {
       outcome = this.insertOutboundRaw(input);
     });
     tx();
-    const quota = this.enforceQuota(input.nowMs ?? this.nowMs());
-    return { ...outcome, degraded: quota.degraded };
+
+    if (outcome.inserted) {
+      this.approxTotalBytes += outcome.rowBytes;
+      this.approxUnackedBytes += outcome.rowBytes;
+    }
+
+    const now = input.nowMs ?? this.nowMs();
+    // M2: avoid O(N^2) full-table SUM scan on every single insert when well below quota
+    if (this.approxTotalBytes > this.maxBytes) {
+      const quota = this.enforceQuota(now);
+      return { inserted: outcome.inserted, id: outcome.id, degraded: quota.degraded };
+    }
+    return {
+      inserted: outcome.inserted,
+      id: outcome.id,
+      degraded: this.getMeta("spool_degraded") === "1",
+    };
   }
 
   enqueueEventsWithCursor(
@@ -147,12 +210,17 @@ export class DurableSpool {
     const now = nowMs ?? this.nowMs();
     let insertedCount = 0;
     let duplicates = 0;
+    let addedBytes = 0;
 
     const tx = this.db.transaction(() => {
       for (const item of inputs) {
         const res = this.insertOutboundRaw({ ...item, nowMs: item.nowMs ?? now });
-        if (res.inserted) insertedCount += 1;
-        else duplicates += 1;
+        if (res.inserted) {
+          insertedCount += 1;
+          addedBytes += res.rowBytes;
+        } else {
+          duplicates += 1;
+        }
       }
       this.db
         .query(
@@ -166,8 +234,18 @@ export class DurableSpool {
     });
     tx();
 
-    const quota = this.enforceQuota(now);
-    return { insertedCount, duplicates, degraded: quota.degraded };
+    this.approxTotalBytes += addedBytes;
+    this.approxUnackedBytes += addedBytes;
+
+    if (this.approxTotalBytes > this.maxBytes) {
+      const quota = this.enforceQuota(now);
+      return { insertedCount, duplicates, degraded: quota.degraded };
+    }
+    return {
+      insertedCount,
+      duplicates,
+      degraded: this.getMeta("spool_degraded") === "1",
+    };
   }
 
   enqueueReportWithUploadRecord(
@@ -176,6 +254,7 @@ export class DurableSpool {
   ): { inserted: boolean; degraded: boolean } {
     const now = record.uploadedAt ?? eventInput.nowMs ?? this.nowMs();
     let inserted = false;
+    let addedBytes = 0;
 
     const tx = this.db.transaction(() => {
       const existing = this.db
@@ -194,11 +273,21 @@ export class DurableSpool {
 
       const ev = this.insertOutboundRaw({ ...eventInput, nowMs: now });
       inserted = ev.inserted;
+      addedBytes = ev.rowBytes;
     });
     tx();
 
-    const quota = this.enforceQuota(now);
-    return { inserted, degraded: quota.degraded };
+    this.approxTotalBytes += addedBytes;
+    this.approxUnackedBytes += addedBytes;
+
+    if (this.approxTotalBytes > this.maxBytes) {
+      const quota = this.enforceQuota(now);
+      return { inserted, degraded: quota.degraded };
+    }
+    return {
+      inserted,
+      degraded: this.getMeta("spool_degraded") === "1",
+    };
   }
 
   hasOutboundDedup(dedupKey: string): boolean {
@@ -214,7 +303,7 @@ export class DurableSpool {
       .query(
         `SELECT id, kind, dedup_key, payload_json, payload_sha256, priority, attempts, next_attempt_at, created_at, acked_at
          FROM outbound_events
-         WHERE acked_at IS NULL AND kind = ? AND next_attempt_at <= ?
+         WHERE acked_at IS NULL AND corrupted = 0 AND kind = ? AND next_attempt_at <= ?
          ORDER BY priority DESC, id ASC
          LIMIT ?`,
       )
@@ -232,10 +321,11 @@ export class DurableSpool {
       }>;
 
     const valid: OutboundEventRow[] = [];
+    const corruptedIds: number[] = [];
+
     for (const r of rows) {
       if (sha256Hex(r.payload_json) !== r.payload_sha256) {
-        // Corrupted payload checksum: never upload corrupt data, mark degraded.
-        this.setMeta("checksum_corruption_detected", "1", now);
+        corruptedIds.push(r.id);
         continue;
       }
       valid.push({
@@ -251,6 +341,19 @@ export class DurableSpool {
         ackedAt: r.acked_at,
       });
     }
+
+    // M2: quarantine checksum-corrupted rows immediately so they never loop forever
+    if (corruptedIds.length > 0) {
+      const tx = this.db.transaction(() => {
+        const stmt = this.db.query("UPDATE outbound_events SET corrupted = 1 WHERE id = ?");
+        for (const id of corruptedIds) stmt.run(id);
+      });
+      tx();
+      this.setMeta("checksum_corruption_detected", "1", now);
+      const prevQuarantined = Number(this.getMeta("quarantined_corrupt_count") || "0");
+      this.setMeta("quarantined_corrupt_count", String(prevQuarantined + corruptedIds.length), now);
+    }
+
     return valid;
   }
 
@@ -268,6 +371,10 @@ export class DurableSpool {
       }
     });
     tx();
+    if (changed > 0) {
+      this.approxUnackedBytes = this.computeUnackedPayloadBytes();
+      this.maybeCheckpoint(false);
+    }
     return changed;
   }
 
@@ -392,7 +499,7 @@ export class DurableSpool {
       .query(
         `SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB)) + LENGTH(CAST(dedup_key AS BLOB)) + 128), 0) AS total_bytes
          FROM outbound_events
-         WHERE acked_at IS NULL`,
+         WHERE acked_at IS NULL AND corrupted = 0`,
       )
       .get() as { total_bytes: number } | null;
     return Number(row?.total_bytes ?? 0);
@@ -412,14 +519,18 @@ export class DurableSpool {
 
     if (totalBytes <= this.maxBytes) {
       const unackedBytes = this.computeUnackedPayloadBytes();
+      this.approxTotalBytes = totalBytes;
+      this.approxUnackedBytes = unackedBytes;
       if (unackedBytes <= Math.floor(this.maxBytes * 0.8)) {
         this.setMeta("spool_degraded", "0", now);
       }
       return { degraded: this.getMeta("spool_degraded") === "1", evicted: 0, totalBytes };
     }
 
-    // Step 1: purge already-acked rows first
-    const purgedAcked = this.db.query("DELETE FROM outbound_events WHERE acked_at IS NOT NULL").run();
+    // Step 1: purge already-acked and quarantined corrupted rows first
+    const purgedAcked = this.db
+      .query("DELETE FROM outbound_events WHERE acked_at IS NOT NULL OR corrupted = 1")
+      .run();
     if (Number(purgedAcked.changes) > 0) {
       totalBytes = this.computePayloadBytes();
     }
@@ -434,7 +545,7 @@ export class DurableSpool {
             .query(
               `SELECT id, LENGTH(CAST(payload_json AS BLOB)) + LENGTH(CAST(dedup_key AS BLOB)) + 128 AS sz
                FROM outbound_events
-               WHERE acked_at IS NULL AND priority = ?
+               WHERE acked_at IS NULL AND corrupted = 0 AND priority = ?
                ORDER BY created_at ASC, id ASC
                LIMIT 100`,
             )
@@ -462,11 +573,17 @@ export class DurableSpool {
       }
     }
 
-    // Recheck exact bytes
     totalBytes = this.computePayloadBytes();
+    this.approxTotalBytes = totalBytes;
+    this.approxUnackedBytes = this.computeUnackedPayloadBytes();
+
     const stillOver = totalBytes > this.maxBytes;
     if (stillOver || evicted > 0) {
       this.setMeta("spool_degraded", "1", now);
+    }
+
+    if (evicted > 0 || Number(purgedAcked.changes) > 0) {
+      this.maybeCheckpoint(true);
     }
 
     return { degraded: this.getMeta("spool_degraded") === "1", evicted, totalBytes };
@@ -476,7 +593,12 @@ export class DurableSpool {
     const res = this.db
       .query("DELETE FROM outbound_events WHERE acked_at IS NOT NULL AND acked_at < ?")
       .run(cutoffMs);
-    return Number(res.changes);
+    const removed = Number(res.changes);
+    if (removed > 0) {
+      this.syncByteCounters();
+      this.maybeCheckpoint(true);
+    }
+    return removed;
   }
 
   getStats(): SpoolStats {
@@ -486,7 +608,7 @@ export class DurableSpool {
                 MIN(created_at) AS oldest_at,
                 COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB)) + LENGTH(CAST(dedup_key AS BLOB)) + 128), 0) AS bytes
          FROM outbound_events
-         WHERE acked_at IS NULL`,
+         WHERE acked_at IS NULL AND corrupted = 0`,
       )
       .get() as { cnt: number; oldest_at: number | null; bytes: number };
 

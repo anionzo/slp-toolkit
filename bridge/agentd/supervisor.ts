@@ -180,6 +180,8 @@ export class AgentdSupervisor {
   private flushing = false;
   private polling = false;
   private signalHandler: (() => void) | null = null;
+  private readonly inFlight = new Set<Promise<unknown>>();
+  private stopPromise: Promise<void> | null = null;
 
   constructor(deps: AgentdSupervisorDeps) {
     this.config = deps.config;
@@ -281,6 +283,18 @@ export class AgentdSupervisor {
     return this.state;
   }
 
+  private trackInFlight<T>(promise: Promise<T>): Promise<T> {
+    this.inFlight.add(promise);
+    promise.finally(() => {
+      this.inFlight.delete(promise);
+    });
+    return promise;
+  }
+
+  private canAccessSpool(): boolean {
+    return this.state !== "stopping" && !this.spool.isClosed();
+  }
+
   buildHealthAndHeartbeat(): { health: HealthSnapshot; heartbeat: HeartbeatPayload } {
     const rss = this.rssMonitor.sample();
     const spoolStats = this.spool.getStats();
@@ -325,66 +339,79 @@ export class AgentdSupervisor {
   }
 
   async flushSpoolOnce(): Promise<{ eventsUploaded: number; reportsUploaded: number }> {
-    if (this.flushing) return { eventsUploaded: 0, reportsUploaded: 0 };
+    if (this.flushing || !this.canAccessSpool()) return { eventsUploaded: 0, reportsUploaded: 0 };
     this.flushing = true;
-    let eventsUploaded = 0;
-    let reportsUploaded = 0;
 
-    try {
-      // 1. Flush ready registry events in chunks <= 200
-      while (true) {
-        const rows = this.spool.claimReadyEvents("registry_event", MAX_EVENTS_PER_BATCH, this.nowMs());
-        if (rows.length === 0) break;
+    return this.trackInFlight(
+      (async () => {
+        let eventsUploaded = 0;
+        let reportsUploaded = 0;
 
-        const payloads = rows.map((r) => JSON.parse(r.payloadJson) as RegistryEventPayload);
-        const res = await this.cloudClient.uploadEvents(payloads);
+        try {
+          // 1. Flush ready registry events in chunks <= 200
+          while (!this.spool.isClosed()) {
+            const rows = this.spool.claimReadyEvents("registry_event", MAX_EVENTS_PER_BATCH, this.nowMs());
+            if (rows.length === 0) break;
 
-        if (res.ok) {
-          this.spool.markAcked(rows.map((r) => r.id), this.nowMs());
-          eventsUploaded += rows.length;
-          this.lastSyncAt = new Date(this.nowMs()).toISOString();
-          this.lastError = null;
-        } else {
-          // Partial chunk upload? Ack only what was already uploaded, retry the rest.
-          if (res.uploadedCount > 0) {
-            const ackedIds = rows.slice(0, res.uploadedCount).map((r) => r.id);
-            const retryIds = rows.slice(res.uploadedCount).map((r) => r.id);
-            this.spool.markAcked(ackedIds, this.nowMs());
-            this.spool.markRetry(retryIds, this.nowMs(), this.randomFn);
-            eventsUploaded += res.uploadedCount;
-          } else {
-            this.spool.markRetry(rows.map((r) => r.id), this.nowMs(), this.randomFn);
+            const payloads = rows.map((r) => JSON.parse(r.payloadJson) as RegistryEventPayload);
+            const res = await this.cloudClient.uploadEvents(payloads);
+
+            if (this.spool.isClosed()) break;
+
+            if (res.ok) {
+              this.spool.markAcked(rows.map((r) => r.id), this.nowMs());
+              eventsUploaded += rows.length;
+              this.lastSyncAt = new Date(this.nowMs()).toISOString();
+              this.lastError = null;
+            } else {
+              if (res.uploadedCount > 0) {
+                const ackedIds = rows.slice(0, res.uploadedCount).map((r) => r.id);
+                const retryIds = rows.slice(res.uploadedCount).map((r) => r.id);
+                this.spool.markAcked(ackedIds, this.nowMs());
+                this.spool.markRetry(retryIds, this.nowMs(), this.randomFn);
+                eventsUploaded += res.uploadedCount;
+              } else {
+                this.spool.markRetry(rows.map((r) => r.id), this.nowMs(), this.randomFn);
+              }
+              this.lastError = redactSecrets(res.error || `upload events HTTP ${res.status}`, this.knownSecrets);
+              break;
+            }
+
+            if (rows.length < MAX_EVENTS_PER_BATCH || this.getState() === "stopping") break;
           }
-          this.lastError = redactSecrets(res.error || `upload events HTTP ${res.status}`, this.knownSecrets);
-          break;
+
+          // 2. Flush ready captured reports
+          if (!this.spool.isClosed() && this.getState() !== "stopping") {
+            const reportRows = this.spool.claimReadyEvents("report_upload", 50, this.nowMs());
+            for (const row of reportRows) {
+              if (this.spool.isClosed()) break;
+              const payload = JSON.parse(row.payloadJson) as ReportUploadPayload;
+              const res = await this.cloudClient.uploadReportMessage(payload);
+              if (this.spool.isClosed()) break;
+              if (res.ok || res.status === 409) {
+                this.spool.markAcked([row.id], this.nowMs());
+                reportsUploaded += 1;
+                this.lastSyncAt = new Date(this.nowMs()).toISOString();
+              } else {
+                this.spool.markRetry([row.id], this.nowMs(), this.randomFn);
+                this.lastError = redactSecrets(res.error || `upload report HTTP ${res.status}`, this.knownSecrets);
+              }
+              if (this.getState() === "stopping") break;
+            }
+          }
+
+          // Keep spool tidy by pruning acked events older than 1 hour
+          if (!this.spool.isClosed()) {
+            this.spool.pruneAckedOlderThan(this.nowMs() - 60 * 60 * 1000);
+            this.spool.enforceQuota(this.nowMs());
+          }
+
+          return { eventsUploaded, reportsUploaded };
+        } finally {
+          this.flushing = false;
         }
-
-        if (rows.length < MAX_EVENTS_PER_BATCH) break;
-      }
-
-      // 2. Flush ready captured reports
-      const reportRows = this.spool.claimReadyEvents("report_upload", 50, this.nowMs());
-      for (const row of reportRows) {
-        const payload = JSON.parse(row.payloadJson) as ReportUploadPayload;
-        const res = await this.cloudClient.uploadReportMessage(payload);
-        if (res.ok || res.status === 409) {
-          this.spool.markAcked([row.id], this.nowMs());
-          reportsUploaded += 1;
-          this.lastSyncAt = new Date(this.nowMs()).toISOString();
-        } else {
-          this.spool.markRetry([row.id], this.nowMs(), this.randomFn);
-          this.lastError = redactSecrets(res.error || `upload report HTTP ${res.status}`, this.knownSecrets);
-        }
-      }
-
-      // Keep spool tidy by pruning acked events older than 1 hour
-      this.spool.pruneAckedOlderThan(this.nowMs() - 60 * 60 * 1000);
-      this.spool.enforceQuota(this.nowMs());
-
-      return { eventsUploaded, reportsUploaded };
-    } finally {
-      this.flushing = false;
-    }
+      })(),
+    );
   }
 
   async pollAndDeliverOnce(): Promise<{
@@ -394,7 +421,7 @@ export class AgentdSupervisor {
     messagesReleasedPermanent: number;
     messagesReleasedTransient: number;
   }> {
-    if (this.polling) {
+    if (this.polling || !this.canAccessSpool()) {
       return {
         revChanged: false,
         messagesAcked: 0,
@@ -405,44 +432,62 @@ export class AgentdSupervisor {
     }
     this.polling = true;
 
-    try {
-      let revChanged = false;
-      const scopes = this.config.syncScopes;
-      if (scopes.length > 0) {
-        const revRes = await this.cloudClient.pollSyncRev(scopes);
-        if (revRes.ok) {
-          for (const [k, v] of Object.entries(revRes.revs)) {
-            if (this.lastRevs[k] !== v) {
-              revChanged = true;
-              this.lastRevs[k] = v;
+    return this.trackInFlight(
+      (async () => {
+        try {
+          let revChanged = false;
+          const scopes = this.config.syncScopes;
+          if (scopes.length > 0) {
+            const revRes = await this.cloudClient.pollSyncRev(scopes);
+            if (revRes.ok) {
+              for (const [k, v] of Object.entries(revRes.revs)) {
+                if (this.lastRevs[k] !== v) {
+                  revChanged = true;
+                  this.lastRevs[k] = v;
+                }
+              }
+            } else if (revRes.status !== 404) {
+              this.lastError = redactSecrets(revRes.error || `/sync/rev HTTP ${revRes.status}`, this.knownSecrets);
             }
           }
-        } else if (revRes.status !== 404) {
-          this.lastError = redactSecrets(revRes.error || `/sync/rev HTTP ${revRes.status}`, this.knownSecrets);
-        }
-      }
 
-      const drain = await this.deliveryEngine.drainOnce();
-      return {
-        revChanged,
-        messagesAcked: drain.acked,
-        messagesDedupAcked: drain.dedupAcked,
-        messagesReleasedPermanent: drain.releasedPermanent,
-        messagesReleasedTransient: drain.releasedTransient,
-      };
-    } finally {
-      this.polling = false;
-    }
+          if (this.state === "stopping" || this.spool.isClosed()) {
+            return {
+              revChanged,
+              messagesAcked: 0,
+              messagesDedupAcked: 0,
+              messagesReleasedPermanent: 0,
+              messagesReleasedTransient: 0,
+            };
+          }
+
+          const drain = await this.deliveryEngine.drainOnce();
+          return {
+            revChanged,
+            messagesAcked: drain.acked,
+            messagesDedupAcked: drain.dedupAcked,
+            messagesReleasedPermanent: drain.releasedPermanent,
+            messagesReleasedTransient: drain.releasedTransient,
+          };
+        } finally {
+          this.polling = false;
+        }
+      })(),
+    );
   }
 
   async emitHeartbeatOnce(): Promise<{ ok: boolean; health: HealthSnapshot }> {
-    const { health, heartbeat } = this.buildHealthAndHeartbeat();
-    writeHealthAtomic(this.healthPath, health);
-    const res = await this.cloudClient.sendHeartbeat(heartbeat);
-    if (!res.ok && res.status !== 404) {
-      this.lastError = redactSecrets(res.error || `heartbeat HTTP ${res.status}`, this.knownSecrets);
-    }
-    return { ok: res.ok, health };
+    return this.trackInFlight(
+      (async () => {
+        const { health, heartbeat } = this.buildHealthAndHeartbeat();
+        writeHealthAtomic(this.healthPath, health);
+        const res = await this.cloudClient.sendHeartbeat(heartbeat);
+        if (!res.ok && res.status !== 404) {
+          this.lastError = redactSecrets(res.error || `heartbeat HTTP ${res.status}`, this.knownSecrets);
+        }
+        return { ok: res.ok, health };
+      })(),
+    );
   }
 
   async runOnce(): Promise<RunOnceSummary> {
@@ -472,8 +517,13 @@ export class AgentdSupervisor {
     this.state = transitionLifecycle(this.state, "start");
     this.startedAt = new Date(this.nowMs()).toISOString();
 
-    // Best-effort initial hub upsert
-    const putRes = await this.cloudClient.upsertHub(this.hub, this.config.sendPaths);
+    // Best-effort initial hub upsert (tracked as in-flight; check state after await!)
+    const putRes = await this.trackInFlight(
+      this.cloudClient.upsertHub(this.hub, this.config.sendPaths),
+    );
+    // B5: abort startup cleanly if stop() was requested while awaiting upsertHub
+    if (this.state !== "starting") return;
+
     if (!putRes.ok && putRes.status !== 404) {
       this.lastError = redactSecrets(putRes.error || `PUT hub HTTP ${putRes.status}`, this.knownSecrets);
     }
@@ -486,18 +536,23 @@ export class AgentdSupervisor {
 
     // Immediate first cycle
     await this.runOnce();
+    // B5: abort timer installation if stop() was requested during initial runOnce()
+    if (this.state !== "starting") return;
 
     this.sweepTimer = setInterval(() => {
+      if (!this.canAccessSpool()) return;
       this.outboxWatcher.sweep();
       this.fileWatcher.sweep();
       void this.flushSpoolOnce();
     }, this.config.sweepIntervalMs);
 
     this.pollTimer = setInterval(() => {
+      if (!this.canAccessSpool()) return;
       void this.pollAndDeliverOnce();
     }, this.config.pollIntervalMs);
 
     this.heartbeatTimer = setInterval(() => {
+      if (!this.canAccessSpool()) return;
       void this.emitHeartbeatOnce();
     }, this.config.heartbeatIntervalMs);
 
@@ -513,40 +568,73 @@ export class AgentdSupervisor {
   }
 
   async stop(): Promise<void> {
-    if (this.state === "stopped" || this.state === "stopping") return;
+    if (this.stopPromise) return this.stopPromise;
+    if (this.state === "stopped") {
+      // Even if start() was never called (e.g. runOnce-only usage), close SQLite cleanly after in-flight work.
+      this.stopPromise = (async () => {
+        await this.drainInFlight();
+        this.spool.close();
+      })();
+      try {
+        await this.stopPromise;
+      } finally {
+        this.stopPromise = null;
+      }
+      return;
+    }
+
     this.state = transitionLifecycle(this.state, "stop");
 
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
+    this.stopPromise = (async () => {
+      if (this.sweepTimer) {
+        clearInterval(this.sweepTimer);
+        this.sweepTimer = null;
+      }
+      if (this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      }
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
 
-    if (this.signalHandler) {
-      process.off("SIGINT", this.signalHandler);
-      process.off("SIGTERM", this.signalHandler);
-      this.signalHandler = null;
-    }
+      if (this.signalHandler) {
+        process.off("SIGINT", this.signalHandler);
+        process.off("SIGTERM", this.signalHandler);
+        this.signalHandler = null;
+      }
 
-    this.outboxWatcher.stop();
-    this.fileWatcher.stop();
-    this.paseoWs.stop();
+      this.outboxWatcher.stop();
+      this.fileWatcher.stop();
+      this.paseoWs.stop();
+
+      // B5: wait for ALL in-flight flush/delivery/heartbeat operations to finish BEFORE closing SQLite!
+      await this.drainInFlight();
+
+      try {
+        if (!this.spool.isClosed()) {
+          const { health } = this.buildHealthAndHeartbeat();
+          writeHealthAtomic(this.healthPath, health);
+        }
+      } catch {
+        // best effort on shutdown
+      }
+
+      this.spool.close();
+      this.state = transitionLifecycle(this.state, "stopped");
+    })();
 
     try {
-      const { health } = this.buildHealthAndHeartbeat();
-      writeHealthAtomic(this.healthPath, health);
-    } catch {
-      // best effort on shutdown
+      await this.stopPromise;
+    } finally {
+      this.stopPromise = null;
     }
+  }
 
-    this.spool.close();
-    this.state = transitionLifecycle(this.state, "stopped");
+  private async drainInFlight(): Promise<void> {
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight]);
+    }
   }
 }

@@ -133,11 +133,19 @@ export class DeliveryEngine {
       summary.leased = ordered.length;
 
       for (const msg of ordered) {
-        const finalState = await this.deliverMessage(msg);
-        if (finalState === "acked") summary.acked += 1;
-        else if (finalState === "dedup_acked") summary.dedupAcked += 1;
-        else if (finalState === "released_permanent") summary.releasedPermanent += 1;
-        else if (finalState === "released_transient") summary.releasedTransient += 1;
+        // B5: isolate per-message errors so one failing message cannot abort the rest of the batch
+        try {
+          const finalState = await this.deliverMessage(msg);
+          if (finalState === "acked") summary.acked += 1;
+          else if (finalState === "dedup_acked") summary.dedupAcked += 1;
+          else if (finalState === "released_permanent") summary.releasedPermanent += 1;
+          else if (finalState === "released_transient") summary.releasedTransient += 1;
+        } catch (err) {
+          summary.errors += 1;
+          this.onError?.(
+            `deliverMessage(${msg.id}) threw: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
 
       return summary;
@@ -206,7 +214,7 @@ export class DeliveryEngine {
           messageId: msg.id,
           leaseToken: msg.leaseToken,
           permanent: true,
-          reason: "agent_not_found",
+          reason: sendRes.kind === "agent_not_found" ? "agent_not_found" : sendRes.reason,
         });
         return state;
       }
@@ -250,6 +258,7 @@ export class DeliveryEngine {
         `itsaplan-inbox:${msg.id}`;
 
       let sessionToken: string | undefined;
+      let issuedTokenId: string | undefined;
       if (this.issueSessionTokens) {
         const tokRes = await this.cloudClient.issueSessionToken({
           role,
@@ -258,23 +267,42 @@ export class DeliveryEngine {
         });
         if (tokRes.ok && tokRes.data?.token) {
           sessionToken = tokRes.data.token;
+          issuedTokenId = tokRes.data.tokenId;
         }
       }
 
-      const dispatchRes = await this.processAdapter.dispatchProject({
-        project,
-        messageId: msg.id,
-        subject: msg.subject,
-        body: msg.body,
-        origin: originLabel,
-        taskId,
-        issueKey,
-        reportPath,
-        parentAgentId,
-        role,
-        name,
-        sessionToken,
-      });
+      const revokeIssuedToken = async () => {
+        if (!sessionToken && !issuedTokenId) return;
+        try {
+          await this.cloudClient.revokeSessionToken({
+            ...(issuedTokenId ? { tokenId: issuedTokenId } : {}),
+          });
+        } catch {
+          // best-effort token revocation on failed dispatch
+        }
+      };
+
+      let dispatchRes: Awaited<ReturnType<ProcessAdapter["dispatchProject"]>>;
+      try {
+        dispatchRes = await this.processAdapter.dispatchProject({
+          project,
+          messageId: msg.id,
+          subject: msg.subject,
+          body: msg.body,
+          origin: originLabel,
+          taskId,
+          issueKey,
+          reportPath,
+          parentAgentId,
+          role,
+          name,
+          sessionToken,
+        });
+      } catch (err) {
+        // B3: revoke issued token if dispatch throws unexpectedly
+        await revokeIssuedToken();
+        throw err;
+      }
 
       if (dispatchRes.ok) {
         this.spool.recordDelivered(msg.id, msg.leaseToken, this.nowMs());
@@ -289,6 +317,9 @@ export class DeliveryEngine {
         }
         return state;
       }
+
+      // B3: best-effort revoke session token when dispatch fails!
+      await revokeIssuedToken();
 
       state = transitionDelivery(
         state,
