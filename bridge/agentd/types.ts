@@ -9,6 +9,15 @@ export const MAX_EVENTS_PER_BATCH = 200;
 export const MAX_BATCH_BYTES = 1024 * 1024 - 4096; // <= 1 MiB with framing headroom
 export const MAX_SYNC_REV_SCOPES_PER_REQUEST = 20;
 
+export const DEFAULT_MIRROR_OPERATION_TIMEOUT_MS = 120_000; // 120 seconds
+export const DEFAULT_MIRROR_MAX_FILE_BYTES = 1_048_576; // 1 MiB
+export const MIRROR_MAX_PATH_LENGTH = 255;
+export const MIRROR_MAX_PATH_DEPTH = 6;
+export const MIRROR_ALLOWED_DIRS = ["tasks", "docs", "memory", "decisions"] as const;
+export const MAX_MIRROR_PUSH_CHANGES_PER_REQUEST = 200;
+export const MAX_MIRROR_ACK_ITEMS_PER_REQUEST = 500;
+export const MAX_MIRROR_RECONCILE_FILES_PER_REQUEST = 500;
+
 export const BACKOFF_STEPS_MS = [1_000, 2_000, 5_000, 15_000, 60_000, 300_000] as const;
 
 export type SpoolEventKind = "registry_event" | "report_upload";
@@ -211,6 +220,219 @@ export interface HubIdentity {
   paseoAppBaseUrl?: string;
 }
 
+export type MirrorEntityType = "issue" | "document" | "memory" | "decision";
+
+export type MirrorServerSyncState = "active" | "conflicted" | "tombstoned";
+
+export type MirrorLocalState =
+  | "in_sync"
+  | "local_dirty"
+  | "remote_dirty"
+  | "pulling"
+  | "pushing"
+  | "error";
+
+export type MirrorOperationKind = "pull" | "push" | "reconcile";
+
+export type MirrorResolution = "keep_server" | "keep_local" | "manual";
+
+export interface MirrorBindingConfig {
+  bindingId: number;
+  projectKey: string;
+  repoPath: string;
+  knownsRoot: string;
+  branch?: string;
+}
+
+export interface MirrorBindingRecord {
+  bindingId: number;
+  projectKey: string;
+  repoPath: string;
+  knownsRoot: string;
+  branch: string;
+  lastPulledRev: number;
+  currentRev: number;
+  lastPullAt: number | null;
+  lastPushAt: number | null;
+  lastReconcileAt: number | null;
+  lastError: string | null;
+  updatedAt: number;
+}
+
+export interface MirrorObjectRecord {
+  bindingId: number;
+  knownsPath: string;
+  objectId: string | null;
+  entityType: MirrorEntityType;
+  entityId: string | null;
+  knownsId: string | null;
+  localState: MirrorLocalState;
+  serverSyncState: MirrorServerSyncState;
+  dbRev: number;
+  baseDbRev: number;
+  fileHash: string;
+  frontmatterHash: string;
+  baseFileHash: string;
+  lastOperation: MirrorOperationKind | null;
+  operationStartedAt: number | null;
+  lastError: string | null;
+  updatedAt: number;
+}
+
+export interface MirrorBindingDto {
+  id: number;
+  projectId?: number;
+  projectKey?: string;
+  teamId?: number;
+  hubId?: string | null;
+  ownerKeyId?: string | null;
+  repoPath: string;
+  knownsRoot: string;
+  branch?: string;
+  enabled?: boolean;
+  autoPushEnabled?: boolean;
+  lastPulledRev?: number;
+  currentRev?: number;
+  lastReconciledAt?: string | null;
+  openConflictCount?: number;
+  objectCount?: number;
+  status?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface MirrorPullItemDto {
+  objectId: string | null;
+  entityType: MirrorEntityType;
+  entityId: string;
+  knownsId: string;
+  knownsPath: string;
+  action: "upsert" | "delete";
+  syncState: MirrorServerSyncState;
+  dbRev: number;
+  fileHash: string;
+  frontmatterHash: string;
+  content: string | null;
+  deletedAt: string | null;
+}
+
+export interface MirrorPullResponseDto {
+  bindingId: number;
+  sinceRev: number;
+  headRev: number;
+  lastPulledRev: number;
+  items: MirrorPullItemDto[];
+}
+
+export interface MirrorPullAckItemDto {
+  entityType: MirrorEntityType;
+  entityId: string;
+  knownsId: string;
+  knownsPath: string;
+  dbRev: number;
+  fileHash: string;
+  frontmatterHash: string;
+  action: "upsert" | "delete";
+}
+
+export interface MirrorPullAckResponseDto {
+  bindingId: number;
+  lastPulledRev: number;
+  currentRev: number;
+  ackedCount: number;
+}
+
+export interface MirrorPushChangeDto {
+  entityType: MirrorEntityType;
+  entityId?: string;
+  knownsId?: string;
+  knownsPath: string;
+  baseDbRev: number;
+  baseFileHash?: string;
+  fileHash: string;
+  frontmatterHash: string;
+  content: string;
+  deleted?: boolean;
+}
+
+export interface MirrorPushItemResultDto {
+  knownsPath: string;
+  canonicalPath?: string;
+  entityType: MirrorEntityType;
+  entityId?: string;
+  status: "accepted" | "unchanged" | "conflict" | "stale" | "rejected";
+  dbRev?: number;
+  fileHash?: string;
+  frontmatterHash?: string;
+  canonicalContent?: string;
+  conflictId?: string;
+  conflictKind?: string;
+  dbSnapshot?: string | null;
+  reason?: string;
+}
+
+export interface MirrorPushResponseDto {
+  bindingId: number;
+  currentRev: number;
+  acceptedCount: number;
+  conflictCount: number;
+  staleCount: number;
+  results: MirrorPushItemResultDto[];
+}
+
+export interface MirrorReconcileLocalFileDto {
+  knownsPath: string;
+  fileHash: string;
+  frontmatterHash?: string;
+  content?: string;
+  baseDbRev?: number;
+}
+
+export interface MirrorReconcileResponseDto {
+  bindingId: number;
+  currentRev: number;
+  created: number;
+  updated: number;
+  tombstoned: number;
+  conflictsOpened: number;
+  reconciledAt: string;
+}
+
+export interface MirrorConflictDto {
+  id: string;
+  bindingId: number;
+  objectId?: string | null;
+  knownsPath: string;
+  entityType?: MirrorEntityType;
+  entityId?: string;
+  conflictKind: string;
+  status: string;
+  baseSnapshot?: string | null;
+  dbSnapshot?: string | null;
+  fileSnapshot?: string | null;
+  fileHash?: string;
+  dbHash?: string;
+  createdAt?: string;
+  resolvedAt?: string | null;
+}
+
+export interface MirrorResolveResponseDto {
+  conflict: MirrorConflictDto;
+  object: Record<string, unknown>;
+  currentRev: number;
+  resurrected: boolean;
+}
+
+export interface MirrorBindingStatusDto {
+  binding: MirrorBindingDto;
+  currentRev: number;
+  lastPulledRev: number;
+  lagRev: number;
+  counts: Record<string, number>;
+  objects: Array<Record<string, unknown>>;
+  recentEvents: Array<Record<string, unknown>>;
+}
+
 export interface AgentdConfig {
   slpHome: string;
   apiUrl: string;
@@ -235,6 +457,8 @@ export interface AgentdConfig {
   enableFsWatch: boolean;
   enableWs: boolean;
   knownSecrets?: string[];
+  mirrorBindings?: MirrorBindingConfig[];
+  mirrorOperationTimeoutMs?: number;
 }
 
 export interface SessionIndexEntry {

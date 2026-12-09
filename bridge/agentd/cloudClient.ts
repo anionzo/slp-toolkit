@@ -2,10 +2,25 @@ import { redactSecrets } from "./redact.ts";
 import {
   MAX_BATCH_BYTES,
   MAX_EVENTS_PER_BATCH,
+  MAX_MIRROR_ACK_ITEMS_PER_REQUEST,
+  MAX_MIRROR_PUSH_CHANGES_PER_REQUEST,
+  MAX_MIRROR_RECONCILE_FILES_PER_REQUEST,
   MAX_SYNC_REV_SCOPES_PER_REQUEST,
   type HeartbeatPayload,
   type HubIdentity,
   type InboxMessage,
+  type MirrorBindingDto,
+  type MirrorBindingStatusDto,
+  type MirrorConflictDto,
+  type MirrorPullAckItemDto,
+  type MirrorPullAckResponseDto,
+  type MirrorPullResponseDto,
+  type MirrorPushChangeDto,
+  type MirrorPushResponseDto,
+  type MirrorReconcileLocalFileDto,
+  type MirrorReconcileResponseDto,
+  type MirrorResolution,
+  type MirrorResolveResponseDto,
   type RegistryEventPayload,
   type ReportUploadPayload,
 } from "./types.ts";
@@ -71,6 +86,15 @@ export function chunkEvents(
   }
 
   if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+export function chunkArray<T>(items: readonly T[], maxPerChunk: number): T[][] {
+  const size = Math.max(1, Math.floor(maxPerChunk));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
   return chunks;
 }
 
@@ -383,5 +407,256 @@ export class CloudClient {
 
   async sendHeartbeat(payload: HeartbeatPayload): Promise<ApiResult> {
     return this.request("POST", `${this.hubBasePath()}/agentd/heartbeat`, payload);
+  }
+
+  async listMirrorBindings(projectKey: string): Promise<ApiResult<{ items: MirrorBindingDto[] }>> {
+    return this.request<{ items: MirrorBindingDto[] }>(
+      "GET",
+      `/projects/${encodeURIComponent(projectKey)}/pro/mirror/bindings`,
+    );
+  }
+
+  async createMirrorBinding(
+    projectKey: string,
+    body: {
+      hubId?: string;
+      repoPath: string;
+      knownsRoot: string;
+      branch?: string;
+      autoPushEnabled?: boolean;
+    },
+  ): Promise<ApiResult<MirrorBindingDto>> {
+    return this.request<MirrorBindingDto>(
+      "POST",
+      `/projects/${encodeURIComponent(projectKey)}/pro/mirror/bindings`,
+      { hubId: this.hubId, ...body },
+    );
+  }
+
+  async getMirrorBindingStatus(bindingId: number): Promise<ApiResult<MirrorBindingStatusDto>> {
+    return this.request<MirrorBindingStatusDto>(
+      "GET",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/status`,
+    );
+  }
+
+  async pullMirrorChanges(
+    bindingId: number,
+    body: { sinceRev?: number; includeContent?: boolean } = {},
+  ): Promise<ApiResult<MirrorPullResponseDto>> {
+    return this.request<MirrorPullResponseDto>(
+      "POST",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/pull`,
+      body,
+    );
+  }
+
+  /**
+   * Acknowledge a pull batch, automatically chunking `ackedItems` into batches of at most 500 items.
+   */
+  async ackMirrorPull(
+    bindingId: number,
+    body: { lastPulledRev: number; ackedItems?: MirrorPullAckItemDto[] },
+  ): Promise<ApiResult<MirrorPullAckResponseDto>> {
+    const route = `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/pull/ack`;
+    const items = body.ackedItems;
+    if (!items || items.length <= MAX_MIRROR_ACK_ITEMS_PER_REQUEST) {
+      return this.request<MirrorPullAckResponseDto>("POST", route, body);
+    }
+
+    const chunks = chunkArray(items, MAX_MIRROR_ACK_ITEMS_PER_REQUEST);
+    let totalAcked = 0;
+    let lastPulledRev = 0;
+    let currentRev = 0;
+
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      const isLast = i === chunks.length - 1;
+      const chunkRev = isLast ? body.lastPulledRev : 0;
+      const res = await this.request<MirrorPullAckResponseDto>("POST", route, {
+        lastPulledRev: chunkRev,
+        ackedItems: chunk,
+      });
+      if (!res.ok || !res.data) {
+        return res;
+      }
+      totalAcked += Number(res.data.ackedCount ?? chunk.length);
+      lastPulledRev = Math.max(lastPulledRev, Number(res.data.lastPulledRev ?? chunkRev));
+      currentRev = Math.max(currentRev, Number(res.data.currentRev ?? chunkRev));
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        bindingId,
+        lastPulledRev: Math.max(lastPulledRev, body.lastPulledRev),
+        currentRev,
+        ackedCount: totalAcked,
+      },
+    };
+  }
+
+  /**
+   * Push local file changes to the server, automatically chunking into batches of at most 200 changes.
+   * Both HTTP 200 and HTTP 409 carrying a structured `results` payload are valid protocol responses.
+   */
+  async pushMirrorChanges(
+    bindingId: number,
+    body: { changes: MirrorPushChangeDto[] },
+  ): Promise<ApiResult<MirrorPushResponseDto>> {
+    const route = `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/push`;
+    const changes = body.changes ?? [];
+    if (changes.length <= MAX_MIRROR_PUSH_CHANGES_PER_REQUEST) {
+      const res = await this.request<MirrorPushResponseDto>("POST", route, { changes });
+      if (res.status === 409 && res.data && Array.isArray(res.data.results)) {
+        return { ok: true, status: 409, data: res.data };
+      }
+      return res;
+    }
+
+    const chunks = chunkArray(changes, MAX_MIRROR_PUSH_CHANGES_PER_REQUEST);
+    const mergedResults: MirrorPushResponseDto["results"] = [];
+    let currentRev = 0;
+    let acceptedCount = 0;
+    let conflictCount = 0;
+    let staleCount = 0;
+    let sawConflictStatus = false;
+
+    for (const chunk of chunks) {
+      const raw = await this.request<MirrorPushResponseDto>("POST", route, { changes: chunk });
+      const isStructuredConflict =
+        raw.status === 409 && Boolean(raw.data) && Array.isArray(raw.data?.results);
+      if ((!raw.ok && !isStructuredConflict) || !raw.data || !Array.isArray(raw.data.results)) {
+        return {
+          ok: false,
+          status: raw.status,
+          data:
+            mergedResults.length > 0
+              ? {
+                  bindingId,
+                  currentRev,
+                  acceptedCount,
+                  conflictCount,
+                  staleCount,
+                  results: mergedResults,
+                }
+              : undefined,
+          error: raw.error || `push HTTP ${raw.status}`,
+        };
+      }
+      if (raw.status === 409) sawConflictStatus = true;
+      currentRev = Math.max(currentRev, Number(raw.data.currentRev ?? 0));
+      acceptedCount += Number(raw.data.acceptedCount ?? 0);
+      conflictCount += Number(raw.data.conflictCount ?? 0);
+      staleCount += Number(raw.data.staleCount ?? 0);
+      mergedResults.push(...raw.data.results);
+    }
+
+    return {
+      ok: true,
+      status: sawConflictStatus ? 409 : 200,
+      data: {
+        bindingId,
+        currentRev,
+        acceptedCount,
+        conflictCount,
+        staleCount,
+        results: mergedResults,
+      },
+    };
+  }
+
+  /**
+   * Reconcile a binding, automatically chunking `localFiles` into batches of at most 500 files.
+   * When > 500 files, sends all chunks with `partial: true`, followed by one `{ localFiles: [], finalize: true }` request.
+   */
+  async reconcileMirrorBinding(
+    bindingId: number,
+    body: {
+      localFiles?: MirrorReconcileLocalFileDto[];
+      partial?: boolean;
+      finalize?: boolean;
+    } = {},
+  ): Promise<ApiResult<MirrorReconcileResponseDto>> {
+    const route = `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/reconcile`;
+    const localFiles = body.localFiles;
+    if (!localFiles || localFiles.length <= MAX_MIRROR_RECONCILE_FILES_PER_REQUEST) {
+      return this.request<MirrorReconcileResponseDto>("POST", route, body);
+    }
+
+    const chunks = chunkArray(localFiles, MAX_MIRROR_RECONCILE_FILES_PER_REQUEST);
+    let currentRev = 0;
+    let created = 0;
+    let updated = 0;
+    let tombstoned = 0;
+    let conflictsOpened = 0;
+    let reconciledAt = "";
+
+    for (const chunk of chunks) {
+      const res = await this.request<MirrorReconcileResponseDto>("POST", route, {
+        localFiles: chunk,
+        partial: true,
+      });
+      if (!res.ok || !res.data) {
+        return res;
+      }
+      currentRev = Math.max(currentRev, Number(res.data.currentRev ?? 0));
+      created += Number(res.data.created ?? 0);
+      updated += Number(res.data.updated ?? 0);
+      tombstoned += Number(res.data.tombstoned ?? 0);
+      conflictsOpened += Number(res.data.conflictsOpened ?? 0);
+      reconciledAt = res.data.reconciledAt || reconciledAt;
+    }
+
+    const fin = await this.request<MirrorReconcileResponseDto>("POST", route, {
+      localFiles: [],
+      finalize: true,
+    });
+    if (!fin.ok || !fin.data) {
+      return fin;
+    }
+    currentRev = Math.max(currentRev, Number(fin.data.currentRev ?? 0));
+    created += Number(fin.data.created ?? 0);
+    updated += Number(fin.data.updated ?? 0);
+    tombstoned += Number(fin.data.tombstoned ?? 0);
+    conflictsOpened += Number(fin.data.conflictsOpened ?? 0);
+    reconciledAt = fin.data.reconciledAt || reconciledAt;
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        bindingId,
+        currentRev,
+        created,
+        updated,
+        tombstoned,
+        conflictsOpened,
+        reconciledAt,
+      },
+    };
+  }
+
+  async listMirrorConflicts(
+    bindingId: number,
+    status?: "open" | "resolved" | "all",
+  ): Promise<ApiResult<{ items: MirrorConflictDto[] }>> {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return this.request<{ items: MirrorConflictDto[] }>(
+      "GET",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/conflicts${qs}`,
+    );
+  }
+
+  async resolveMirrorConflict(
+    conflictId: string,
+    body: { resolution: MirrorResolution; mergedContent?: string },
+  ): Promise<ApiResult<MirrorResolveResponseDto>> {
+    return this.request<MirrorResolveResponseDto>(
+      "POST",
+      `/pro/mirror/conflicts/${encodeURIComponent(conflictId)}/resolve`,
+      body,
+    );
   }
 }

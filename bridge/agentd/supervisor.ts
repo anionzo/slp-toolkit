@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { CloudClient, type FetchFn } from "./cloudClient.ts";
 import { DeliveryEngine } from "./delivery.ts";
+import { MirrorEngine } from "./mirror.ts";
 import { OutboxWatcher } from "./outboxWatcher.ts";
 import { PaseoWsClient } from "./paseoWs.ts";
 import { ProcessAdapter, type SpawnRunner } from "./processAdapter.ts";
@@ -145,9 +146,13 @@ export interface RunOnceSummary {
   messagesDedupAcked: number;
   messagesReleasedPermanent: number;
   messagesReleasedTransient: number;
+  mirrorPulls: number;
+  mirrorRecoveredTimeouts: number;
   heartbeatOk: boolean;
   health: HealthSnapshot;
 }
+
+const MIRROR_SCOPE_RE = /^proMirror:(\d+)$/;
 
 export class AgentdSupervisor {
   readonly config: AgentdConfig;
@@ -159,6 +164,7 @@ export class AgentdSupervisor {
   readonly cloudClient: CloudClient;
   readonly processAdapter: ProcessAdapter;
   readonly deliveryEngine: DeliveryEngine;
+  readonly mirrorEngine: MirrorEngine;
   readonly rssMonitor: RssMonitor;
   readonly healthPath: string;
 
@@ -173,6 +179,7 @@ export class AgentdSupervisor {
   private lastError: string | null = null;
   private lastRevs: Record<string, string> = {};
   private mirrorLagMs = 0;
+  private readonly mirrorLagSinceMs = new Map<number, number>();
 
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -272,6 +279,22 @@ export class AgentdSupervisor {
       nowMs: this.nowMs,
     });
 
+    this.mirrorEngine = new MirrorEngine({
+      slpHome: deps.config.slpHome,
+      spool: this.spool,
+      cloudClient: this.cloudClient,
+      operationTimeoutMs: deps.config.mirrorOperationTimeoutMs,
+      knownSecrets: this.knownSecrets,
+      nowMs: this.nowMs,
+      onError: recordError,
+    });
+
+    if (Array.isArray(deps.config.mirrorBindings) && deps.config.mirrorBindings.length > 0) {
+      this.mirrorEngine.syncConfigBindings(deps.config.mirrorBindings);
+    }
+    // Recover any stale pulling/pushing operations left over from a prior daemon crash
+    this.mirrorEngine.recoverTimedOutOperations();
+
     this.rssMonitor = new RssMonitor({
       warnBytes: deps.config.rssWarnBytes ?? DEFAULT_RSS_WARN_BYTES,
       warnDurationMs: deps.config.rssWarnDurationMs ?? DEFAULT_RSS_WARN_DURATION_MS,
@@ -321,9 +344,72 @@ export class AgentdSupervisor {
     };
   }
 
+  private computeMirrorLagMs(): number {
+    if (!this.canAccessSpool()) return this.mirrorLagMs;
+    const now = this.nowMs();
+    let maxLag = 0;
+    for (const since of this.mirrorLagSinceMs.values()) {
+      maxLag = Math.max(maxLag, Math.max(0, now - since));
+    }
+    const bindings = this.spool.listMirrorBindings();
+    for (const b of bindings) {
+      if (b.currentRev > b.lastPulledRev) {
+        const since = this.mirrorLagSinceMs.get(b.bindingId) ?? b.lastPullAt ?? b.updatedAt;
+        maxLag = Math.max(maxLag, Math.max(0, now - since));
+      }
+    }
+    this.mirrorLagMs = maxLag;
+    return maxLag;
+  }
+
+  private getEffectiveSyncScopes(): string[] {
+    const scopes = new Set<string>(this.config.syncScopes);
+    if (this.canAccessSpool()) {
+      for (const b of this.spool.listMirrorBindings()) {
+        scopes.add(`proMirror:${b.bindingId}`);
+      }
+    }
+    return [...scopes];
+  }
+
+  private async pullMirrorBindingTracked(bindingId: number): Promise<boolean> {
+    if (!this.canAccessSpool()) return false;
+    if (!this.mirrorLagSinceMs.has(bindingId)) {
+      this.mirrorLagSinceMs.set(bindingId, this.nowMs());
+    }
+    const res = await this.mirrorEngine.pullBinding(bindingId);
+    if (res.ok) {
+      this.mirrorLagSinceMs.delete(bindingId);
+      this.lastSyncAt = new Date(this.nowMs()).toISOString();
+      this.computeMirrorLagMs();
+      return true;
+    }
+    this.computeMirrorLagMs();
+    return false;
+  }
+
+  async pullRegisteredMirrorBindingsOnce(): Promise<number> {
+    if (!this.canAccessSpool()) return 0;
+    return this.trackInFlight(
+      (async () => {
+        if (!this.canAccessSpool()) return 0;
+        this.mirrorEngine.recoverTimedOutOperations();
+        const bindings = this.spool.listMirrorBindings();
+        let pulled = 0;
+        for (const b of bindings) {
+          if (!this.canAccessSpool()) break;
+          const ok = await this.pullMirrorBindingTracked(b.bindingId);
+          if (ok) pulled += 1;
+        }
+        return pulled;
+      })(),
+    );
+  }
+
   buildHealthAndHeartbeat(): { health: HealthSnapshot; heartbeat: HeartbeatPayload } {
     const rss = this.rssMonitor.sample();
     const spoolStats = this.spool.getStats();
+    const mirrorLagMs = this.computeMirrorLagMs();
     const degradedReasons = [...spoolStats.degradedReasons];
     if (rss.rssWarning) degradedReasons.push("rss_above_threshold_5m");
     const degraded = degradedReasons.length > 0;
@@ -344,7 +430,7 @@ export class AgentdSupervisor {
       degradedReasons,
       wsState: this.paseoWs.getState(),
       cursors: spoolStats.cursors,
-      mirrorLagMs: this.mirrorLagMs,
+      mirrorLagMs,
       lastSyncAt: this.lastSyncAt,
       lastError: this.lastError,
     };
@@ -442,6 +528,7 @@ export class AgentdSupervisor {
 
   async pollAndDeliverOnce(): Promise<{
     revChanged: boolean;
+    mirrorPulls: number;
     messagesAcked: number;
     messagesDedupAcked: number;
     messagesReleasedPermanent: number;
@@ -450,6 +537,7 @@ export class AgentdSupervisor {
     if (this.polling || !this.canAccessSpool()) {
       return {
         revChanged: false,
+        mirrorPulls: 0,
         messagesAcked: 0,
         messagesDedupAcked: 0,
         messagesReleasedPermanent: 0,
@@ -462,7 +550,9 @@ export class AgentdSupervisor {
       (async () => {
         try {
           let revChanged = false;
-          const scopes = this.config.syncScopes;
+          let mirrorPulls = 0;
+          const changedMirrorBindings: number[] = [];
+          const scopes = this.getEffectiveSyncScopes();
           if (scopes.length > 0) {
             const revRes = await this.cloudClient.pollSyncRev(scopes);
             if (revRes.ok) {
@@ -470,6 +560,16 @@ export class AgentdSupervisor {
                 if (this.lastRevs[k] !== v) {
                   revChanged = true;
                   this.lastRevs[k] = v;
+                  const mirrorMatch = k.match(MIRROR_SCOPE_RE);
+                  if (mirrorMatch && this.canAccessSpool()) {
+                    const bindingId = Number(mirrorMatch[1]);
+                    if (this.spool.getMirrorBinding(bindingId)) {
+                      if (!this.mirrorLagSinceMs.has(bindingId)) {
+                        this.mirrorLagSinceMs.set(bindingId, this.nowMs());
+                      }
+                      changedMirrorBindings.push(bindingId);
+                    }
+                  }
                 }
               }
             } else if (revRes.status !== 404) {
@@ -477,9 +577,16 @@ export class AgentdSupervisor {
             }
           }
 
+          for (const bindingId of changedMirrorBindings) {
+            if (!this.canAccessSpool()) break;
+            const pulled = await this.pullMirrorBindingTracked(bindingId);
+            if (pulled) mirrorPulls += 1;
+          }
+
           if (this.state === "stopping" || this.spool.isClosed()) {
             return {
               revChanged,
+              mirrorPulls,
               messagesAcked: 0,
               messagesDedupAcked: 0,
               messagesReleasedPermanent: 0,
@@ -490,6 +597,7 @@ export class AgentdSupervisor {
           const drain = await this.deliveryEngine.drainOnce();
           return {
             revChanged,
+            mirrorPulls,
             messagesAcked: drain.acked,
             messagesDedupAcked: drain.dedupAcked,
             messagesReleasedPermanent: drain.releasedPermanent,
@@ -540,11 +648,14 @@ export class AgentdSupervisor {
             messagesDedupAcked: 0,
             messagesReleasedPermanent: 0,
             messagesReleasedTransient: 0,
+            mirrorPulls: 0,
+            mirrorRecoveredTimeouts: 0,
             heartbeatOk: false,
             health: emptyHealth(),
           };
         }
 
+        const recovered = this.mirrorEngine.recoverTimedOutOperations();
         const outbox = this.outboxWatcher.sweep();
         const files = this.fileWatcher.sweep();
 
@@ -556,6 +667,7 @@ export class AgentdSupervisor {
           ? await this.pollAndDeliverOnce()
           : {
               revChanged: false,
+              mirrorPulls: 0,
               messagesAcked: 0,
               messagesDedupAcked: 0,
               messagesReleasedPermanent: 0,
@@ -576,6 +688,8 @@ export class AgentdSupervisor {
           messagesDedupAcked: delivered.messagesDedupAcked,
           messagesReleasedPermanent: delivered.messagesReleasedPermanent,
           messagesReleasedTransient: delivered.messagesReleasedTransient,
+          mirrorPulls: delivered.mirrorPulls,
+          mirrorRecoveredTimeouts: recovered.length,
           heartbeatOk: hb.ok,
           health: hb.health,
         };
@@ -605,6 +719,12 @@ export class AgentdSupervisor {
       this.paseoWs.start();
     }
 
+    // Startup pull for any registered mirror bindings
+    if (this.spool.listMirrorBindings().length > 0) {
+      await this.pullRegisteredMirrorBindingsOnce();
+      if (this.state !== "starting") return;
+    }
+
     // Immediate first cycle
     await this.runOnce();
     // B5: abort timer installation if stop() was requested during initial runOnce()
@@ -612,6 +732,7 @@ export class AgentdSupervisor {
 
     this.sweepTimer = setInterval(() => {
       if (!this.canAccessSpool()) return;
+      this.mirrorEngine.recoverTimedOutOperations();
       this.outboxWatcher.sweep();
       this.fileWatcher.sweep();
       void this.flushSpoolOnce();
