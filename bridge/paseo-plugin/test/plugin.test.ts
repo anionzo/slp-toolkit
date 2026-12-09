@@ -165,3 +165,90 @@ test("sink both still posts to worker when outbox write fails", async () => {
     else process.env.SLP_HOME = prev.home;
   }
 });
+
+test("default outbox mode never calls fetch or spawns processes and emits exact snake_case event", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-home-outbox-"));
+  const cfgPath = path.join(home, "bridge.json");
+  // Even when workerUrl/hmacSecret exist in config, default/explicit sink=outbox must never touch network.
+  fs.writeFileSync(cfgPath, JSON.stringify({ sink: "outbox", workerUrl: "http://worker.test", hmacSecret: "secret" }), "utf8");
+  const prev = { cfg: process.env.SLP_BRIDGE_CONFIG, fetch: globalThis.fetch };
+  let fetchCalled = 0;
+  process.env.SLP_BRIDGE_CONFIG = cfgPath;
+  globalThis.fetch = async () => {
+    fetchCalled += 1;
+    throw new Error("fetch must not be called in outbox sink mode");
+  };
+  const bunGlobal = (globalThis as any).Bun;
+  const origBunSpawn = bunGlobal?.spawn;
+  let spawnCalled = 0;
+  if (bunGlobal && typeof origBunSpawn === "function") {
+    bunGlobal.spawn = () => {
+      spawnCalled += 1;
+      throw new Error("spawn must not be called in outbox sink mode");
+    };
+  }
+  try {
+    const pluginSource = fs.readFileSync(path.resolve(import.meta.dirname, "../index.server.ts"), "utf8");
+    assert.equal(/\bchild_process\b/.test(pluginSource), false, "plugin must not import child_process");
+    assert.equal(/\bBun\.spawn\b/.test(pluginSource), false, "plugin must not call Bun.spawn");
+
+    const server = fakeServer();
+    const dispose = contribute(server as any);
+    const created = await server.hooks["agent.create.before"]({
+      request: { env: { ...env, SLP_HOME: home }, metadata: {} },
+    });
+    assert.ok(created?.metadata?.slp);
+
+    await server.hooks["agent.turn.after"]({
+      agent: { id: "a-outbox", cwd: "/repo/app", metadata: created.metadata },
+      turnId: "t-outbox-1",
+      outcome: { kind: "completed" },
+    });
+
+    assert.equal(fetchCalled, 0);
+    assert.equal(spawnCalled, 0);
+
+    const outboxDir = path.join(home, "cloud", "outbox");
+    const files = fs.readdirSync(outboxDir);
+    assert.equal(files.length, 1);
+    assert.equal(files.some((f) => f.endsWith(".tmp")), false);
+
+    const parsed = JSON.parse(fs.readFileSync(path.join(outboxDir, files[0]), "utf8"));
+    assert.deepEqual(Object.keys(parsed).sort(), [
+      "agent_id",
+      "cwd",
+      "error",
+      "event_id",
+      "name",
+      "origin",
+      "outcome",
+      "project",
+      "report_path",
+      "role",
+      "task_id",
+      "ts",
+      "turn_id",
+    ]);
+    assert.equal(parsed.agent_id, "a-outbox");
+    assert.equal(parsed.turn_id, "t-outbox-1");
+    assert.equal(parsed.outcome, "completed");
+    assert.equal(parsed.error, null);
+    assert.equal(parsed.project, "dyneq");
+    assert.equal(parsed.role, "peer");
+    assert.equal(parsed.name, "slp-42");
+    assert.equal(parsed.task_id, "SLP-7");
+    assert.equal(parsed.origin, "itsaplan:42");
+    assert.equal(parsed.report_path, "/tmp/slp-42-report.md");
+    assert.equal(parsed.cwd, "/repo/app");
+    assert.equal(typeof parsed.ts, "number");
+    assert.equal("workspaceId" in parsed, false);
+    assert.equal("finishedAt" in parsed, false);
+
+    if (typeof dispose === "function") dispose();
+  } finally {
+    globalThis.fetch = prev.fetch;
+    if (bunGlobal && origBunSpawn) bunGlobal.spawn = origBunSpawn;
+    if (prev.cfg === undefined) delete process.env.SLP_BRIDGE_CONFIG;
+    else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
+  }
+});

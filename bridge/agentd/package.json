@@ -1,0 +1,13 @@
+{
+  "name": "slp-agentd",
+  "version": "0.1.0",
+  "description": "Single-process Bun background daemon for SLP outbox/file/WS ingestion, durable SQLite spool, and SLP inbox delivery.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun run index.ts start",
+    "status": "bun run index.ts status",
+    "soak": "bun run soak.ts",
+    "test": "bun test"
+  }
+}

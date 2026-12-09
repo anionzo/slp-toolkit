@@ -151,7 +151,7 @@ export function writeOutbox(dir: string, event: { event_id: string }): string {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${event.event_id}.json`);
   if (fs.existsSync(file)) return file;
-  const tmp = `${file}.${process.pid}.tmp`;
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(event), "utf8");
   fs.renameSync(tmp, file);
   return file;
