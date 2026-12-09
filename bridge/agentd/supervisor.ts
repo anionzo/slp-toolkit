@@ -1,0 +1,711 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { CloudClient, type FetchFn } from "./cloudClient.ts";
+import { DeliveryEngine } from "./delivery.ts";
+import { OutboxWatcher } from "./outboxWatcher.ts";
+import { PaseoWsClient } from "./paseoWs.ts";
+import { ProcessAdapter, type SpawnRunner } from "./processAdapter.ts";
+import { collectEnvSecrets, redactSecrets } from "./redact.ts";
+import { SlpFileWatcher } from "./slpFileWatcher.ts";
+import { DurableSpool } from "./spool.ts";
+import {
+  AGENTD_VERSION,
+  DEFAULT_MAX_REPORT_BYTES,
+  DEFAULT_RSS_WARN_BYTES,
+  DEFAULT_RSS_WARN_DURATION_MS,
+  DEFAULT_SPOOL_MAX_BYTES,
+  MAX_EVENTS_PER_BATCH,
+  type AgentdConfig,
+  type DaemonLifecycleState,
+  type HealthSnapshot,
+  type HeartbeatPayload,
+  type HubIdentity,
+  type RegistryEventPayload,
+  type ReportUploadPayload,
+} from "./types.ts";
+
+export type LifecycleEvent = "start" | "ready" | "stop" | "stopped";
+
+export function transitionLifecycle(
+  current: DaemonLifecycleState,
+  event: LifecycleEvent,
+): DaemonLifecycleState {
+  switch (current) {
+    case "stopped":
+      if (event === "start") return "starting";
+      if (event === "stop" || event === "stopped") return "stopped";
+      break;
+    case "starting":
+      if (event === "ready") return "running";
+      if (event === "stop") return "stopping";
+      break;
+    case "running":
+      if (event === "stop") return "stopping";
+      break;
+    case "stopping":
+      if (event === "stopped") return "stopped";
+      if (event === "stop") return "stopping";
+      break;
+  }
+  throw new Error(`Forbidden daemon lifecycle transition: '${current}' --(${event})--> ?`);
+}
+
+export interface RssMonitorOptions {
+  warnBytes?: number;
+  warnDurationMs?: number;
+  getRssBytes?: () => number;
+  nowMs?: () => number;
+}
+
+export interface RssSample {
+  rssBytes: number;
+  rssWarning: boolean;
+  rssWarnSince: string | null;
+}
+
+/**
+ * Monitors RSS and raises `rssWarning = true` only when RSS continuously exceeds
+ * `warnBytes` (default 100 MiB) for at least `warnDurationMs` (default 5 minutes).
+ */
+export class RssMonitor {
+  readonly warnBytes: number;
+  readonly warnDurationMs: number;
+  private readonly getRssBytes: () => number;
+  private readonly nowMs: () => number;
+  private warnSinceMs: number | null = null;
+  private warningActive = false;
+
+  constructor(options: RssMonitorOptions = {}) {
+    this.warnBytes = options.warnBytes ?? DEFAULT_RSS_WARN_BYTES;
+    this.warnDurationMs = options.warnDurationMs ?? DEFAULT_RSS_WARN_DURATION_MS;
+    this.getRssBytes = options.getRssBytes ?? (() => process.memoryUsage().rss);
+    this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  sample(): RssSample {
+    const rssBytes = this.getRssBytes();
+    const now = this.nowMs();
+
+    if (rssBytes > this.warnBytes) {
+      if (this.warnSinceMs === null) {
+        this.warnSinceMs = now;
+      }
+      if (now - this.warnSinceMs >= this.warnDurationMs) {
+        this.warningActive = true;
+      }
+    } else {
+      this.warnSinceMs = null;
+      this.warningActive = false;
+    }
+
+    return {
+      rssBytes,
+      rssWarning: this.warningActive,
+      rssWarnSince: this.warnSinceMs !== null ? new Date(this.warnSinceMs).toISOString() : null,
+    };
+  }
+}
+
+export function writeHealthAtomic(healthPath: string, snapshot: HealthSnapshot): void {
+  fs.mkdirSync(path.dirname(healthPath), { recursive: true });
+  const tmp = `${healthPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, healthPath);
+}
+
+export function readHealthSnapshot(slpHome: string): HealthSnapshot | null {
+  const healthPath = path.join(slpHome, "agentd", "health.json");
+  try {
+    return JSON.parse(fs.readFileSync(healthPath, "utf8")) as HealthSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export interface AgentdSupervisorDeps {
+  config: AgentdConfig;
+  hub: HubIdentity;
+  fetchFn?: FetchFn;
+  spawnRunner?: SpawnRunner;
+  WebSocketImpl?: typeof WebSocket;
+  getRssBytes?: () => number;
+  nowMs?: () => number;
+  randomFn?: () => number;
+  registerSignals?: boolean;
+}
+
+export interface RunOnceSummary {
+  outboxIngested: number;
+  journalEvents: number;
+  reportsCaptured: number;
+  eventsUploaded: number;
+  reportsUploaded: number;
+  messagesAcked: number;
+  messagesDedupAcked: number;
+  messagesReleasedPermanent: number;
+  messagesReleasedTransient: number;
+  heartbeatOk: boolean;
+  health: HealthSnapshot;
+}
+
+export class AgentdSupervisor {
+  readonly config: AgentdConfig;
+  readonly hub: HubIdentity;
+  readonly spool: DurableSpool;
+  readonly outboxWatcher: OutboxWatcher;
+  readonly fileWatcher: SlpFileWatcher;
+  readonly paseoWs: PaseoWsClient;
+  readonly cloudClient: CloudClient;
+  readonly processAdapter: ProcessAdapter;
+  readonly deliveryEngine: DeliveryEngine;
+  readonly rssMonitor: RssMonitor;
+  readonly healthPath: string;
+
+  private readonly nowMs: () => number;
+  private readonly randomFn: () => number;
+  private readonly knownSecrets: string[];
+  private readonly registerSignals: boolean;
+
+  private state: DaemonLifecycleState = "stopped";
+  private startedAt: string;
+  private lastSyncAt: string | null = null;
+  private lastError: string | null = null;
+  private lastRevs: Record<string, string> = {};
+  private mirrorLagMs = 0;
+
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private flushing = false;
+  private polling = false;
+  private signalHandler: (() => void) | null = null;
+  private readonly inFlight = new Set<Promise<unknown>>();
+  private stopPromise: Promise<void> | null = null;
+  private lastHealth: HealthSnapshot | null = null;
+
+  constructor(deps: AgentdSupervisorDeps) {
+    this.config = deps.config;
+    this.hub = deps.hub;
+    this.nowMs = deps.nowMs ?? (() => Date.now());
+    this.randomFn = deps.randomFn ?? Math.random;
+    this.registerSignals = deps.registerSignals ?? true;
+    this.startedAt = new Date(this.nowMs()).toISOString();
+
+    this.knownSecrets = collectEnvSecrets(process.env, [
+      deps.config.apiKey,
+      ...(deps.config.knownSecrets ?? []),
+    ]);
+
+    const agentdDir = path.join(deps.config.slpHome, "agentd");
+    this.healthPath = path.join(agentdDir, "health.json");
+
+    this.spool = new DurableSpool({
+      dbPath: path.join(agentdDir, "spool.db"),
+      maxBytes: deps.config.spoolMaxBytes ?? DEFAULT_SPOOL_MAX_BYTES,
+      nowMs: this.nowMs,
+    });
+
+    const recordError = (msg: string) => {
+      this.lastError = redactSecrets(msg, this.knownSecrets).slice(0, 500);
+    };
+
+    this.cloudClient = new CloudClient({
+      apiUrl: deps.config.apiUrl,
+      teamId: deps.config.teamId,
+      hubId: deps.config.hubId,
+      apiKey: deps.config.apiKey,
+      knownSecrets: this.knownSecrets,
+      fetchFn: deps.fetchFn,
+    });
+
+    this.outboxWatcher = new OutboxWatcher({
+      slpHome: deps.config.slpHome,
+      spool: this.spool,
+      hub: deps.hub,
+      sendPaths: deps.config.sendPaths,
+      knownSecrets: this.knownSecrets,
+      enableFsWatch: deps.config.enableFsWatch,
+      onError: recordError,
+      nowMs: this.nowMs,
+    });
+
+    this.fileWatcher = new SlpFileWatcher({
+      slpHome: deps.config.slpHome,
+      spool: this.spool,
+      hub: deps.hub,
+      sendPaths: deps.config.sendPaths,
+      reportPattern: deps.config.reportPattern,
+      maxReportBytes: deps.config.maxReportBytes ?? DEFAULT_MAX_REPORT_BYTES,
+      knownSecrets: this.knownSecrets,
+      enableFsWatch: deps.config.enableFsWatch,
+      onError: recordError,
+      nowMs: this.nowMs,
+    });
+
+    this.paseoWs = new PaseoWsClient({
+      url: deps.config.paseoWsUrl,
+      spool: this.spool,
+      hub: deps.hub,
+      knownSecrets: this.knownSecrets,
+      onError: recordError,
+      nowMs: this.nowMs,
+      WebSocketImpl: deps.WebSocketImpl,
+    });
+
+    this.processAdapter = new ProcessAdapter({
+      slpHome: deps.config.slpHome,
+      paseoBin: deps.config.paseoBin,
+      slpScript: deps.config.slpScript,
+      keyEnv: deps.config.keyEnv,
+      knownSecrets: this.knownSecrets,
+      spawnRunner: deps.spawnRunner,
+    });
+
+    this.deliveryEngine = new DeliveryEngine({
+      slpHome: deps.config.slpHome,
+      spool: this.spool,
+      cloudClient: this.cloudClient,
+      processAdapter: this.processAdapter,
+      issueSessionTokens: deps.config.issueSessionTokens,
+      onError: recordError,
+      nowMs: this.nowMs,
+    });
+
+    this.rssMonitor = new RssMonitor({
+      warnBytes: deps.config.rssWarnBytes ?? DEFAULT_RSS_WARN_BYTES,
+      warnDurationMs: deps.config.rssWarnDurationMs ?? DEFAULT_RSS_WARN_DURATION_MS,
+      getRssBytes: deps.getRssBytes,
+      nowMs: this.nowMs,
+    });
+  }
+
+  getState(): DaemonLifecycleState {
+    return this.state;
+  }
+
+  private trackInFlight<T>(promise: Promise<T>): Promise<T> {
+    this.inFlight.add(promise);
+    const done = () => {
+      this.inFlight.delete(promise);
+    };
+    promise.then(done, done);
+    return promise;
+  }
+
+  private canAccessSpool(): boolean {
+    return this.state !== "stopping" && !this.spool.isClosed();
+  }
+
+  private buildClosedFallbackHealth(): HealthSnapshot {
+    const rss = this.rssMonitor.sample();
+    return {
+      status: rss.rssWarning ? "degraded" : "healthy",
+      version: AGENTD_VERSION,
+      pid: process.pid,
+      startedAt: this.startedAt,
+      updatedAt: new Date(this.nowMs()).toISOString(),
+      rssBytes: rss.rssBytes,
+      rssWarning: rss.rssWarning,
+      rssWarnSince: rss.rssWarnSince,
+      spoolBytes: 0,
+      spoolCount: 0,
+      spoolOldestAt: null,
+      degraded: rss.rssWarning,
+      degradedReasons: rss.rssWarning ? ["rss_above_threshold_5m"] : [],
+      wsState: this.paseoWs.getState(),
+      cursors: {},
+      mirrorLagMs: this.mirrorLagMs,
+      lastSyncAt: this.lastSyncAt,
+      lastError: this.lastError,
+    };
+  }
+
+  buildHealthAndHeartbeat(): { health: HealthSnapshot; heartbeat: HeartbeatPayload } {
+    const rss = this.rssMonitor.sample();
+    const spoolStats = this.spool.getStats();
+    const degradedReasons = [...spoolStats.degradedReasons];
+    if (rss.rssWarning) degradedReasons.push("rss_above_threshold_5m");
+    const degraded = degradedReasons.length > 0;
+
+    const health: HealthSnapshot = {
+      status: degraded ? "degraded" : "healthy",
+      version: AGENTD_VERSION,
+      pid: process.pid,
+      startedAt: this.startedAt,
+      updatedAt: new Date(this.nowMs()).toISOString(),
+      rssBytes: rss.rssBytes,
+      rssWarning: rss.rssWarning,
+      rssWarnSince: rss.rssWarnSince,
+      spoolBytes: spoolStats.spoolBytes,
+      spoolCount: spoolStats.spoolCount,
+      spoolOldestAt: spoolStats.spoolOldestAt,
+      degraded,
+      degradedReasons,
+      wsState: this.paseoWs.getState(),
+      cursors: spoolStats.cursors,
+      mirrorLagMs: this.mirrorLagMs,
+      lastSyncAt: this.lastSyncAt,
+      lastError: this.lastError,
+    };
+
+    const heartbeat: HeartbeatPayload = {
+      version: health.version,
+      rssBytes: health.rssBytes,
+      rssWarning: health.rssWarning,
+      spoolBytes: health.spoolBytes,
+      spoolCount: health.spoolCount,
+      spoolOldestAt: health.spoolOldestAt,
+      degraded: health.degraded,
+      cursors: health.cursors,
+      mirrorLagMs: health.mirrorLagMs,
+    };
+
+    return { health, heartbeat };
+  }
+
+  async flushSpoolOnce(): Promise<{ eventsUploaded: number; reportsUploaded: number }> {
+    if (this.flushing || !this.canAccessSpool()) return { eventsUploaded: 0, reportsUploaded: 0 };
+    this.flushing = true;
+
+    return this.trackInFlight(
+      (async () => {
+        let eventsUploaded = 0;
+        let reportsUploaded = 0;
+
+        try {
+          // 1. Flush ready registry events in chunks <= 200
+          while (!this.spool.isClosed()) {
+            const rows = this.spool.claimReadyEvents("registry_event", MAX_EVENTS_PER_BATCH, this.nowMs());
+            if (rows.length === 0) break;
+
+            const payloads = rows.map((r) => JSON.parse(r.payloadJson) as RegistryEventPayload);
+            const res = await this.cloudClient.uploadEvents(payloads);
+
+            if (this.spool.isClosed()) break;
+
+            if (res.ok) {
+              this.spool.markAcked(rows.map((r) => r.id), this.nowMs());
+              eventsUploaded += rows.length;
+              this.lastSyncAt = new Date(this.nowMs()).toISOString();
+              this.lastError = null;
+            } else {
+              if (res.uploadedCount > 0) {
+                const ackedIds = rows.slice(0, res.uploadedCount).map((r) => r.id);
+                const retryIds = rows.slice(res.uploadedCount).map((r) => r.id);
+                this.spool.markAcked(ackedIds, this.nowMs());
+                this.spool.markRetry(retryIds, this.nowMs(), this.randomFn);
+                eventsUploaded += res.uploadedCount;
+              } else {
+                this.spool.markRetry(rows.map((r) => r.id), this.nowMs(), this.randomFn);
+              }
+              this.lastError = redactSecrets(res.error || `upload events HTTP ${res.status}`, this.knownSecrets);
+              break;
+            }
+
+            if (rows.length < MAX_EVENTS_PER_BATCH || this.getState() === "stopping") break;
+          }
+
+          // 2. Flush ready captured reports
+          if (!this.spool.isClosed() && this.getState() !== "stopping") {
+            const reportRows = this.spool.claimReadyEvents("report_upload", 50, this.nowMs());
+            for (const row of reportRows) {
+              if (this.spool.isClosed()) break;
+              const payload = JSON.parse(row.payloadJson) as ReportUploadPayload;
+              const res = await this.cloudClient.uploadReportMessage(payload);
+              if (this.spool.isClosed()) break;
+              if (res.ok || res.status === 409) {
+                this.spool.markAcked([row.id], this.nowMs());
+                reportsUploaded += 1;
+                this.lastSyncAt = new Date(this.nowMs()).toISOString();
+              } else {
+                this.spool.markRetry([row.id], this.nowMs(), this.randomFn);
+                this.lastError = redactSecrets(res.error || `upload report HTTP ${res.status}`, this.knownSecrets);
+              }
+              if (this.getState() === "stopping") break;
+            }
+          }
+
+          // Keep spool tidy by pruning acked events older than 1 hour
+          if (!this.spool.isClosed()) {
+            this.spool.pruneAckedOlderThan(this.nowMs() - 60 * 60 * 1000);
+            this.spool.enforceQuota(this.nowMs());
+          }
+
+          return { eventsUploaded, reportsUploaded };
+        } finally {
+          this.flushing = false;
+        }
+      })(),
+    );
+  }
+
+  async pollAndDeliverOnce(): Promise<{
+    revChanged: boolean;
+    messagesAcked: number;
+    messagesDedupAcked: number;
+    messagesReleasedPermanent: number;
+    messagesReleasedTransient: number;
+  }> {
+    if (this.polling || !this.canAccessSpool()) {
+      return {
+        revChanged: false,
+        messagesAcked: 0,
+        messagesDedupAcked: 0,
+        messagesReleasedPermanent: 0,
+        messagesReleasedTransient: 0,
+      };
+    }
+    this.polling = true;
+
+    return this.trackInFlight(
+      (async () => {
+        try {
+          let revChanged = false;
+          const scopes = this.config.syncScopes;
+          if (scopes.length > 0) {
+            const revRes = await this.cloudClient.pollSyncRev(scopes);
+            if (revRes.ok) {
+              for (const [k, v] of Object.entries(revRes.revs)) {
+                if (this.lastRevs[k] !== v) {
+                  revChanged = true;
+                  this.lastRevs[k] = v;
+                }
+              }
+            } else if (revRes.status !== 404) {
+              this.lastError = redactSecrets(revRes.error || `/sync/rev HTTP ${revRes.status}`, this.knownSecrets);
+            }
+          }
+
+          if (this.state === "stopping" || this.spool.isClosed()) {
+            return {
+              revChanged,
+              messagesAcked: 0,
+              messagesDedupAcked: 0,
+              messagesReleasedPermanent: 0,
+              messagesReleasedTransient: 0,
+            };
+          }
+
+          const drain = await this.deliveryEngine.drainOnce();
+          return {
+            revChanged,
+            messagesAcked: drain.acked,
+            messagesDedupAcked: drain.dedupAcked,
+            messagesReleasedPermanent: drain.releasedPermanent,
+            messagesReleasedTransient: drain.releasedTransient,
+          };
+        } finally {
+          this.polling = false;
+        }
+      })(),
+    );
+  }
+
+  async emitHeartbeatOnce(): Promise<{ ok: boolean; health: HealthSnapshot }> {
+    // B5a: guard before touching SQLite or sending heartbeat when stopping/closed
+    if (!this.canAccessSpool()) {
+      return { ok: false, health: this.lastHealth ?? this.buildClosedFallbackHealth() };
+    }
+    return this.trackInFlight(
+      (async () => {
+        if (!this.canAccessSpool()) {
+          return { ok: false, health: this.lastHealth ?? this.buildClosedFallbackHealth() };
+        }
+        const { health, heartbeat } = this.buildHealthAndHeartbeat();
+        this.lastHealth = health;
+        writeHealthAtomic(this.healthPath, health);
+        const res = await this.cloudClient.sendHeartbeat(heartbeat);
+        if (!res.ok && res.status !== 404) {
+          this.lastError = redactSecrets(res.error || `heartbeat HTTP ${res.status}`, this.knownSecrets);
+        }
+        return { ok: res.ok, health };
+      })(),
+    );
+  }
+
+  async runOnce(): Promise<RunOnceSummary> {
+    // B5a: track entire runOnce() lifecycle in-flight and stop early between phases when stopping/closed
+    return this.trackInFlight(
+      (async () => {
+        const emptyHealth = () => this.lastHealth ?? this.buildClosedFallbackHealth();
+        if (!this.canAccessSpool()) {
+          return {
+            outboxIngested: 0,
+            journalEvents: 0,
+            reportsCaptured: 0,
+            eventsUploaded: 0,
+            reportsUploaded: 0,
+            messagesAcked: 0,
+            messagesDedupAcked: 0,
+            messagesReleasedPermanent: 0,
+            messagesReleasedTransient: 0,
+            heartbeatOk: false,
+            health: emptyHealth(),
+          };
+        }
+
+        const outbox = this.outboxWatcher.sweep();
+        const files = this.fileWatcher.sweep();
+
+        const flushed = this.canAccessSpool()
+          ? await this.flushSpoolOnce()
+          : { eventsUploaded: 0, reportsUploaded: 0 };
+
+        const delivered = this.canAccessSpool()
+          ? await this.pollAndDeliverOnce()
+          : {
+              revChanged: false,
+              messagesAcked: 0,
+              messagesDedupAcked: 0,
+              messagesReleasedPermanent: 0,
+              messagesReleasedTransient: 0,
+            };
+
+        const hb = this.canAccessSpool()
+          ? await this.emitHeartbeatOnce()
+          : { ok: false, health: emptyHealth() };
+
+        return {
+          outboxIngested: outbox.ingested,
+          journalEvents: files.journalEvents,
+          reportsCaptured: files.reportsCaptured,
+          eventsUploaded: flushed.eventsUploaded,
+          reportsUploaded: flushed.reportsUploaded,
+          messagesAcked: delivered.messagesAcked,
+          messagesDedupAcked: delivered.messagesDedupAcked,
+          messagesReleasedPermanent: delivered.messagesReleasedPermanent,
+          messagesReleasedTransient: delivered.messagesReleasedTransient,
+          heartbeatOk: hb.ok,
+          health: hb.health,
+        };
+      })(),
+    );
+  }
+
+  async start(): Promise<void> {
+    if (this.state !== "stopped") return;
+    this.state = transitionLifecycle(this.state, "start");
+    this.startedAt = new Date(this.nowMs()).toISOString();
+
+    // Best-effort initial hub upsert (tracked as in-flight; check state after await!)
+    const putRes = await this.trackInFlight(
+      this.cloudClient.upsertHub(this.hub, this.config.sendPaths),
+    );
+    // B5: abort startup cleanly if stop() was requested while awaiting upsertHub
+    if (this.state !== "starting") return;
+
+    if (!putRes.ok && putRes.status !== 404) {
+      this.lastError = redactSecrets(putRes.error || `PUT hub HTTP ${putRes.status}`, this.knownSecrets);
+    }
+
+    this.outboxWatcher.start();
+    this.fileWatcher.start();
+    if (this.config.enableWs) {
+      this.paseoWs.start();
+    }
+
+    // Immediate first cycle
+    await this.runOnce();
+    // B5: abort timer installation if stop() was requested during initial runOnce()
+    if (this.state !== "starting") return;
+
+    this.sweepTimer = setInterval(() => {
+      if (!this.canAccessSpool()) return;
+      this.outboxWatcher.sweep();
+      this.fileWatcher.sweep();
+      void this.flushSpoolOnce();
+    }, this.config.sweepIntervalMs);
+
+    this.pollTimer = setInterval(() => {
+      if (!this.canAccessSpool()) return;
+      void this.pollAndDeliverOnce();
+    }, this.config.pollIntervalMs);
+
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.canAccessSpool()) return;
+      void this.emitHeartbeatOnce();
+    }, this.config.heartbeatIntervalMs);
+
+    if (this.registerSignals && !this.signalHandler) {
+      this.signalHandler = () => {
+        void this.stop();
+      };
+      process.once("SIGINT", this.signalHandler);
+      process.once("SIGTERM", this.signalHandler);
+    }
+
+    this.state = transitionLifecycle(this.state, "ready");
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    if (this.state === "stopped") {
+      // Even if start() was never called (e.g. runOnce-only usage), close SQLite cleanly after in-flight work.
+      this.stopPromise = (async () => {
+        await this.drainInFlight();
+        this.spool.close();
+      })();
+      try {
+        await this.stopPromise;
+      } finally {
+        this.stopPromise = null;
+      }
+      return;
+    }
+
+    this.state = transitionLifecycle(this.state, "stop");
+
+    this.stopPromise = (async () => {
+      if (this.sweepTimer) {
+        clearInterval(this.sweepTimer);
+        this.sweepTimer = null;
+      }
+      if (this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
+      }
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
+
+      if (this.signalHandler) {
+        process.off("SIGINT", this.signalHandler);
+        process.off("SIGTERM", this.signalHandler);
+        this.signalHandler = null;
+      }
+
+      this.outboxWatcher.stop();
+      this.fileWatcher.stop();
+      this.paseoWs.stop();
+
+      // B5: wait for ALL in-flight flush/delivery/heartbeat operations to finish BEFORE closing SQLite!
+      await this.drainInFlight();
+
+      try {
+        if (!this.spool.isClosed()) {
+          const { health } = this.buildHealthAndHeartbeat();
+          writeHealthAtomic(this.healthPath, health);
+        }
+      } catch {
+        // best effort on shutdown
+      }
+
+      this.spool.close();
+      this.state = transitionLifecycle(this.state, "stopped");
+    })();
+
+    try {
+      await this.stopPromise;
+    } finally {
+      this.stopPromise = null;
+    }
+  }
+
+  private async drainInFlight(): Promise<void> {
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight]);
+    }
+  }
+}
