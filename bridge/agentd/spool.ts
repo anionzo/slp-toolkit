@@ -43,7 +43,7 @@ export interface MirrorBindingPatch {
 export interface MirrorObjectUpsertInput {
   bindingId: number;
   knownsPath: string;
-  objectId?: number | null;
+  objectId?: string | null;
   entityType: MirrorEntityType;
   entityId?: string | null;
   knownsId?: string | null;
@@ -181,7 +181,7 @@ export class DurableSpool {
       CREATE TABLE IF NOT EXISTS mirror_objects (
         binding_id INTEGER NOT NULL,
         knowns_path TEXT NOT NULL,
-        object_id INTEGER,
+        object_id TEXT,
         entity_type TEXT NOT NULL CHECK (entity_type IN ('issue', 'document', 'memory', 'decision')),
         entity_id TEXT,
         knowns_id TEXT,
@@ -206,6 +206,55 @@ export class DurableSpool {
     const cols = this.db.query("PRAGMA table_info(outbound_events)").all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === "corrupted")) {
       this.db.exec("ALTER TABLE outbound_events ADD COLUMN corrupted INTEGER NOT NULL DEFAULT 0;");
+    }
+
+    // B1: Migrate mirror_objects.object_id from legacy INTEGER to TEXT (UUID string) without losing rows
+    const mirrorCols = this.db.query("PRAGMA table_info(mirror_objects)").all() as Array<{
+      name: string;
+      type: string;
+    }>;
+    const objIdCol = mirrorCols.find((c) => c.name === "object_id");
+    if (objIdCol && objIdCol.type.toUpperCase() !== "TEXT") {
+      const migrate = this.db.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE mirror_objects_v2 (
+            binding_id INTEGER NOT NULL,
+            knowns_path TEXT NOT NULL,
+            object_id TEXT,
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('issue', 'document', 'memory', 'decision')),
+            entity_id TEXT,
+            knowns_id TEXT,
+            local_state TEXT NOT NULL DEFAULT 'in_sync'
+              CHECK (local_state IN ('in_sync', 'local_dirty', 'remote_dirty', 'pulling', 'pushing', 'error')),
+            server_sync_state TEXT NOT NULL DEFAULT 'active'
+              CHECK (server_sync_state IN ('active', 'conflicted', 'tombstoned')),
+            db_rev INTEGER NOT NULL DEFAULT 0,
+            base_db_rev INTEGER NOT NULL DEFAULT 0,
+            file_hash TEXT NOT NULL DEFAULT '',
+            frontmatter_hash TEXT NOT NULL DEFAULT '',
+            base_file_hash TEXT NOT NULL DEFAULT '',
+            last_operation TEXT CHECK (last_operation IS NULL OR last_operation IN ('pull', 'push', 'reconcile')),
+            operation_started_at INTEGER,
+            last_error TEXT,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (binding_id, knowns_path)
+          );
+          INSERT INTO mirror_objects_v2
+            (binding_id, knowns_path, object_id, entity_type, entity_id, knowns_id,
+             local_state, server_sync_state, db_rev, base_db_rev, file_hash, frontmatter_hash,
+             base_file_hash, last_operation, operation_started_at, last_error, updated_at)
+          SELECT
+            binding_id, knowns_path,
+            CASE WHEN object_id IS NULL THEN NULL ELSE CAST(object_id AS TEXT) END,
+            entity_type, entity_id, knowns_id,
+            local_state, server_sync_state, db_rev, base_db_rev, file_hash, frontmatter_hash,
+            base_file_hash, last_operation, operation_started_at, last_error, updated_at
+          FROM mirror_objects;
+          DROP TABLE mirror_objects;
+          ALTER TABLE mirror_objects_v2 RENAME TO mirror_objects;
+        `);
+      });
+      migrate();
     }
 
     this.db.exec(`
@@ -773,7 +822,7 @@ export class DurableSpool {
   private mapMirrorObjectRow(row: {
     binding_id: number;
     knowns_path: string;
-    object_id: number | null;
+    object_id: string | number | null;
     entity_type: MirrorEntityType;
     entity_id: string | null;
     knowns_id: string | null;
@@ -792,7 +841,7 @@ export class DurableSpool {
     return {
       bindingId: Number(row.binding_id),
       knownsPath: row.knowns_path,
-      objectId: row.object_id !== null ? Number(row.object_id) : null,
+      objectId: row.object_id != null ? String(row.object_id) : null,
       entityType: row.entity_type,
       entityId: row.entity_id,
       knownsId: row.knowns_id,
@@ -978,7 +1027,7 @@ export class DurableSpool {
       .run(
         input.bindingId,
         input.knownsPath,
-        input.objectId ?? null,
+        input.objectId != null ? String(input.objectId) : null,
         input.entityType,
         input.entityId ?? null,
         input.knownsId ?? null,

@@ -14,6 +14,9 @@ export const DEFAULT_MIRROR_MAX_FILE_BYTES = 1_048_576; // 1 MiB
 export const MIRROR_MAX_PATH_LENGTH = 255;
 export const MIRROR_MAX_PATH_DEPTH = 6;
 export const MIRROR_ALLOWED_DIRS = ["tasks", "docs", "memory", "decisions"] as const;
+export const MAX_MIRROR_PUSH_CHANGES_PER_REQUEST = 200;
+export const MAX_MIRROR_ACK_ITEMS_PER_REQUEST = 500;
+export const MAX_MIRROR_RECONCILE_FILES_PER_REQUEST = 500;
 
 export const BACKOFF_STEPS_MS = [1_000, 2_000, 5_000, 15_000, 60_000, 300_000] as const;
 
@@ -259,7 +262,7 @@ export interface MirrorBindingRecord {
 export interface MirrorObjectRecord {
   bindingId: number;
   knownsPath: string;
-  objectId: number | null;
+  objectId: string | null;
   entityType: MirrorEntityType;
   entityId: string | null;
   knownsId: string | null;
@@ -278,21 +281,28 @@ export interface MirrorObjectRecord {
 
 export interface MirrorBindingDto {
   id: number;
-  projectKey: string;
+  projectId?: number;
+  projectKey?: string;
+  teamId?: number;
   hubId?: string | null;
+  ownerKeyId?: string | null;
   repoPath: string;
   knownsRoot: string;
   branch?: string;
+  enabled?: boolean;
   autoPushEnabled?: boolean;
   lastPulledRev?: number;
   currentRev?: number;
+  lastReconciledAt?: string | null;
+  openConflictCount?: number;
+  objectCount?: number;
   status?: string;
   createdAt?: string;
   updatedAt?: string;
 }
 
 export interface MirrorPullItemDto {
-  objectId: number;
+  objectId: string | null;
   entityType: MirrorEntityType;
   entityId: string;
   knownsId: string;
@@ -347,11 +357,15 @@ export interface MirrorPushChangeDto {
 
 export interface MirrorPushItemResultDto {
   knownsPath: string;
+  canonicalPath?: string;
   entityType: MirrorEntityType;
   entityId?: string;
   status: "accepted" | "unchanged" | "conflict" | "stale" | "rejected";
   dbRev?: number;
-  conflictId?: number;
+  fileHash?: string;
+  frontmatterHash?: string;
+  canonicalContent?: string;
+  conflictId?: string;
   conflictKind?: string;
   dbSnapshot?: string | null;
   reason?: string;
@@ -385,9 +399,9 @@ export interface MirrorReconcileResponseDto {
 }
 
 export interface MirrorConflictDto {
-  id: number;
+  id: string;
   bindingId: number;
-  objectId?: number;
+  objectId?: string | null;
   knownsPath: string;
   entityType?: MirrorEntityType;
   entityId?: string;

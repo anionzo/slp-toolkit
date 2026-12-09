@@ -159,14 +159,67 @@ export function transitionMirrorLocalState(
 
 export function normalizeCanonicalContent(raw: string): string {
   const lf = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  if (lf.length === 0) return "";
   return lf.endsWith("\n") ? lf : `${lf}\n`;
 }
 
+function formatFrontmatterValue(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number") return String(value);
+  return JSON.stringify(value);
+}
+
+function parseFrontmatterValue(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "null" || trimmed === "~") return null;
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) return num;
+  }
+  if (trimmed.startsWith('"') || trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+export function formatCanonicalFrontmatter(fields: Record<string, unknown>): string {
+  return Object.keys(fields)
+    .sort((a, b) => a.localeCompare(b))
+    .map((key) => `${key}: ${formatFrontmatterValue(fields[key])}`)
+    .join("\n");
+}
+
+export function parseFrontmatterFields(canonicalContent: string): Record<string, unknown> {
+  const frontmatter: Record<string, unknown> = {};
+  if (!canonicalContent.startsWith("---\n")) return frontmatter;
+  const endIdx = canonicalContent.indexOf("\n---", 4);
+  if (endIdx === -1) return frontmatter;
+  const afterClose = canonicalContent.slice(endIdx + 4);
+  if (afterClose !== "" && !afterClose.startsWith("\n")) return frontmatter;
+  const fmRaw = canonicalContent.slice(4, endIdx);
+  for (const line of fmRaw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) continue;
+    const key = trimmed.slice(0, colon).trim();
+    const val = trimmed.slice(colon + 1);
+    if (key) frontmatter[key] = parseFrontmatterValue(val);
+  }
+  return frontmatter;
+}
+
 export function extractFrontmatter(canonicalContent: string): string {
-  if (!canonicalContent.startsWith("---\n")) return "";
-  const match = canonicalContent.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
-  return match ? match[1] : "";
+  const fields = parseFrontmatterFields(canonicalContent);
+  return Object.keys(fields).length > 0 ? formatCanonicalFrontmatter(fields) : "";
 }
 
 export function computeCanonicalHashes(rawContent: string): {
@@ -195,12 +248,11 @@ export function entityTypeFromKnownsPath(knownsPath: string): MirrorEntityType {
 }
 
 export function extractKnownsId(knownsPath: string, canonicalContent: string): string {
-  const fm = extractFrontmatter(canonicalContent);
-  if (fm) {
-    const match = fm.match(/^(?:id|taskId|key)\s*:\s*["']?([^"'\n]+?)["']?\s*$/m);
-    if (match && match[1].trim()) {
-      return match[1].trim();
-    }
+  const fields = parseFrontmatterFields(canonicalContent);
+  for (const candidateKey of ["knownsId", "taskId", "key", "id"] as const) {
+    const val = fields[candidateKey];
+    if (typeof val === "string" && val.trim()) return val.trim();
+    if (typeof val === "number" && Number.isFinite(val)) return String(val);
   }
   const slashIdx = knownsPath.indexOf("/");
   const withoutDir = slashIdx >= 0 ? knownsPath.slice(slashIdx + 1) : knownsPath;
@@ -658,6 +710,15 @@ export function validateMirrorContentText(
   return content;
 }
 
+const fsLowLevel = fs as unknown as {
+  constants?: { O_RDONLY?: number; O_NOFOLLOW?: number };
+  openSync: (p: string, flags: string | number) => number;
+};
+
+/**
+ * Opens the leaf file with `O_RDONLY | O_NOFOLLOW` and reads exclusively from the opened
+ * file descriptor after `fstatSync` checks to eliminate leaf symlink TOCTOU races.
+ */
 export function readSafeMirrorFile(
   targetPath: string,
   maxBytes: number = DEFAULT_MIRROR_MAX_FILE_BYTES,
@@ -668,20 +729,67 @@ export function readSafeMirrorFile(
   fileHash: string;
   frontmatterHash: string;
 } {
-  const st = fs.lstatSync(targetPath);
-  if (st.isSymbolicLink()) {
-    throw new MirrorSecurityError("symlink_not_allowed", `Refusing to read symlink: ${targetPath}`);
+  const openFlags: string | number =
+    fsLowLevel.constants && typeof fsLowLevel.constants.O_RDONLY === "number"
+      ? fsLowLevel.constants.O_RDONLY | (fsLowLevel.constants.O_NOFOLLOW ?? 0)
+      : "r";
+
+  let fd: number;
+  try {
+    fd = fsLowLevel.openSync(targetPath, openFlags);
+  } catch (err) {
+    if (isErrnoCode(err, "ELOOP")) {
+      throw new MirrorSecurityError(
+        "symlink_not_allowed",
+        `Refusing to open symlink (O_NOFOLLOW): ${targetPath}`,
+      );
+    }
+    throw err;
   }
-  if (!st.isFile()) {
-    throw new MirrorSecurityError("not_a_regular_file", `Not a regular file: ${targetPath}`);
+
+  let bytes: Buffer;
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.isSymbolicLink()) {
+      throw new MirrorSecurityError("symlink_not_allowed", `Refusing to read symlink: ${targetPath}`);
+    }
+    if (!st.isFile()) {
+      throw new MirrorSecurityError("not_a_regular_file", `Not a regular file: ${targetPath}`);
+    }
+    if (st.size > maxBytes) {
+      throw new MirrorSecurityError(
+        "file_too_large",
+        `Mirror file size ${st.size} exceeds maximum ${maxBytes} bytes`,
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(65536, Math.max(4096, st.size + 1));
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const n = fs.readSync(fd, scratch, 0, scratch.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new MirrorSecurityError(
+          "file_too_large",
+          `Mirror file size exceeds maximum ${maxBytes} bytes`,
+        );
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+
+    bytes = Buffer.alloc(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } finally {
+    fs.closeSync(fd);
   }
-  if (st.size > maxBytes) {
-    throw new MirrorSecurityError(
-      "file_too_large",
-      `Mirror file size ${st.size} exceeds maximum ${maxBytes} bytes`,
-    );
-  }
-  const bytes = fs.readFileSync(targetPath);
+
   const content = validateMirrorContentBytes(bytes, maxBytes);
   const hashes = computeCanonicalHashes(content);
   return {
@@ -753,7 +861,7 @@ export function writeFileAtomicSafe(targetPath: string, content: string, rootRea
 export interface ConflictBackupMeta {
   bindingId: number;
   knownsPath: string;
-  conflictId: number | null;
+  conflictId: string | null;
   conflictKind: string;
   fileHash: string;
   frontmatterHash: string;
@@ -955,7 +1063,7 @@ export class MirrorEngine {
     content: string;
     fileHash?: string;
     frontmatterHash?: string;
-    conflictId?: number | null;
+    conflictId?: string | null;
     conflictKind: string;
     baseDbRev?: number;
     baseFileHash?: string;
@@ -1794,7 +1902,11 @@ export class MirrorEngine {
     }
 
     let scan: { files: ScannedLocalFile[]; rejected: MirrorFileRejection[] };
+    let rootExists = false;
     try {
+      rootExists = validateKnownsRoot(binding.repoPath, binding.knownsRoot, {
+        createIfMissing: false,
+      }).exists;
       scan = this.scanLocalFiles(binding, options.paths);
     } catch (err) {
       const error = this.recordError(this.sanitizeError(err));
@@ -1815,18 +1927,30 @@ export class MirrorEngine {
       };
     }
 
+    const existingRows = this.spool.listMirrorObjects(bindingId);
     const existingMap = new Map<string, MirrorObjectRecord>();
-    for (const row of this.spool.listMirrorObjects(bindingId)) {
+    for (const row of existingRows) {
       existingMap.set(row.knownsPath, row);
     }
 
-    const dirtyEntries: Array<{
-      file: ScannedLocalFile;
+    interface DirtyPushEntry {
+      knownsPath: string;
+      entityType: MirrorEntityType;
+      knownsId: string;
+      canonicalContent: string;
+      fileHash: string;
+      frontmatterHash: string;
+      isDelete: boolean;
       existing: MirrorObjectRecord | null;
       change: MirrorPushChangeDto;
-    }> = [];
+    }
+
+    const dirtyEntries: DirtyPushEntry[] = [];
+    const scannedPathSet = new Set<string>();
+    const rejectedPathSet = new Set<string>(scan.rejected.map((r) => r.knownsPath));
 
     for (const file of scan.files) {
+      scannedPathSet.add(file.knownsPath);
       const existing = existingMap.get(file.knownsPath) ?? null;
       const isDirty =
         !existing ||
@@ -1837,7 +1961,13 @@ export class MirrorEngine {
       if (!isDirty) continue;
 
       dirtyEntries.push({
-        file,
+        knownsPath: file.knownsPath,
+        entityType: file.entityType,
+        knownsId: existing?.knownsId || file.knownsId,
+        canonicalContent: file.canonicalContent,
+        fileHash: file.fileHash,
+        frontmatterHash: file.frontmatterHash,
+        isDelete: false,
         existing,
         change: {
           entityType: file.entityType,
@@ -1851,6 +1981,56 @@ export class MirrorEngine {
           content: file.canonicalContent,
         },
       });
+    }
+
+    // M5: detect tracked local files deleted from `.knowns/` on disk and propagate `deleted: true`
+    if (rootExists) {
+      const explicitSet =
+        options.paths && options.paths.length > 0 ? new Set<string>(options.paths) : null;
+      for (const row of existingRows) {
+        if (explicitSet && !explicitSet.has(row.knownsPath)) continue;
+        if (scannedPathSet.has(row.knownsPath) || rejectedPathSet.has(row.knownsPath)) continue;
+        if (
+          row.serverSyncState === "tombstoned" ||
+          row.localState === "error" ||
+          row.localState === "pulling" ||
+          row.localState === "pushing"
+        ) {
+          continue;
+        }
+        try {
+          const check = resolveSafeMirrorTarget(binding.repoPath, binding.knownsRoot, row.knownsPath, {
+            createRootIfMissing: false,
+            createParents: false,
+          });
+          if (check.exists) continue;
+        } catch {
+          continue;
+        }
+        const delFileHash = row.baseFileHash || row.fileHash;
+        dirtyEntries.push({
+          knownsPath: row.knownsPath,
+          entityType: row.entityType,
+          knownsId: row.knownsId || extractKnownsId(row.knownsPath, ""),
+          canonicalContent: "",
+          fileHash: delFileHash,
+          frontmatterHash: row.frontmatterHash,
+          isDelete: true,
+          existing: row,
+          change: {
+            entityType: row.entityType,
+            ...(row.entityId ? { entityId: row.entityId } : {}),
+            ...(row.knownsId ? { knownsId: row.knownsId } : {}),
+            knownsPath: row.knownsPath,
+            baseDbRev: row.baseDbRev,
+            ...(row.baseFileHash ? { baseFileHash: row.baseFileHash } : {}),
+            fileHash: delFileHash,
+            frontmatterHash: row.frontmatterHash,
+            content: "",
+            deleted: true,
+          },
+        });
+      }
     }
 
     if (dirtyEntries.length === 0) {
@@ -1910,17 +2090,17 @@ export class MirrorEngine {
 
           this.spool.upsertMirrorObject({
             bindingId,
-            knownsPath: entry.file.knownsPath,
+            knownsPath: entry.knownsPath,
             objectId: ex?.objectId ?? null,
-            entityType: entry.file.entityType,
+            entityType: entry.entityType,
             entityId: ex?.entityId ?? null,
-            knownsId: ex?.knownsId ?? entry.file.knownsId,
+            knownsId: ex?.knownsId ?? entry.knownsId,
             localState: pushingState,
             serverSyncState: ex?.serverSyncState ?? "active",
             dbRev: ex?.dbRev ?? 0,
             baseDbRev: ex?.baseDbRev ?? 0,
-            fileHash: entry.file.fileHash,
-            frontmatterHash: entry.file.frontmatterHash,
+            fileHash: entry.fileHash,
+            frontmatterHash: entry.frontmatterHash,
             baseFileHash: ex?.baseFileHash ?? "",
             lastOperation: "push",
             operationStartedAt: opNow,
@@ -1951,12 +2131,15 @@ export class MirrorEngine {
       changes: dirtyEntries.map((e) => e.change),
     });
 
-    if (!pushRes.ok || !pushRes.data || !Array.isArray(pushRes.data.results)) {
+    const hasPartialResults =
+      Boolean(pushRes.data) && Array.isArray(pushRes.data?.results) && pushRes.data!.results.length > 0;
+
+    if ((!pushRes.ok || !pushRes.data || !Array.isArray(pushRes.data.results)) && !hasPartialResults) {
       const reason = this.recordError(pushRes.error || `push HTTP ${pushRes.status}`);
       const failNow = this.nowMs();
       this.spool.runMirrorTransaction(() => {
         for (const entry of dirtyEntries) {
-          const row = this.spool.getMirrorObject(bindingId, entry.file.knownsPath);
+          const row = this.spool.getMirrorObject(bindingId, entry.knownsPath);
           if (!row) continue;
           const nextState =
             row.localState === "pushing"
@@ -1988,10 +2171,94 @@ export class MirrorEngine {
       };
     }
 
-    const data = pushRes.data;
+    const data = pushRes.data!;
     const resultByPath = new Map<string, MirrorPushItemResultDto>();
     for (const r of data.results) {
       resultByPath.set(r.knownsPath, r);
+    }
+
+    // B3 & M2: Apply canonicalPath renames and canonicalContent writes on disk BEFORE committing SQLite in_sync
+    interface PreparedAcceptedSync {
+      targetPath: string;
+      renamedFrom: string | null;
+      finalFileHash: string;
+      finalFrontmatterHash: string;
+      finalKnownsId: string | null;
+      syncError: string | null;
+    }
+
+    const preparedAccepted = new Map<string, PreparedAcceptedSync>();
+
+    for (const entry of dirtyEntries) {
+      if (entry.isDelete) continue;
+      const itemRes = resultByPath.get(entry.knownsPath);
+      if (!itemRes || (itemRes.status !== "accepted" && itemRes.status !== "unchanged")) continue;
+
+      const canonicalPath =
+        itemRes.canonicalPath && itemRes.canonicalPath !== entry.knownsPath
+          ? itemRes.canonicalPath
+          : null;
+      const targetKnownsPath = canonicalPath ?? entry.knownsPath;
+
+      try {
+        let finalContent = entry.canonicalContent;
+        let finalFileHash = itemRes.fileHash || entry.fileHash;
+        let finalFrontmatterHash = itemRes.frontmatterHash || entry.frontmatterHash;
+
+        if (typeof itemRes.canonicalContent === "string") {
+          validateMirrorContentText(itemRes.canonicalContent, this.maxFileBytes);
+          const canonHashes = computeCanonicalHashes(itemRes.canonicalContent);
+          finalContent = canonHashes.canonicalContent;
+          finalFileHash = itemRes.fileHash || canonHashes.fileHash;
+          finalFrontmatterHash = itemRes.frontmatterHash || canonHashes.frontmatterHash;
+        }
+
+        if (canonicalPath !== null) {
+          const destTarget = resolveSafeMirrorTarget(
+            binding.repoPath,
+            binding.knownsRoot,
+            canonicalPath,
+            { createRootIfMissing: true, createParents: true },
+          );
+          this.writeFileFn(destTarget.targetPath, finalContent, destTarget.rootReal);
+
+          const oldTarget = resolveSafeMirrorTarget(
+            binding.repoPath,
+            binding.knownsRoot,
+            entry.knownsPath,
+            { createRootIfMissing: false, createParents: false },
+          );
+          if (oldTarget.exists) {
+            this.unlinkFileFn(oldTarget.targetPath);
+          }
+        } else if (typeof itemRes.canonicalContent === "string" && finalContent !== entry.canonicalContent) {
+          const sameTarget = resolveSafeMirrorTarget(
+            binding.repoPath,
+            binding.knownsRoot,
+            entry.knownsPath,
+            { createRootIfMissing: true, createParents: true },
+          );
+          this.writeFileFn(sameTarget.targetPath, finalContent, sameTarget.rootReal);
+        }
+
+        preparedAccepted.set(entry.knownsPath, {
+          targetPath: targetKnownsPath,
+          renamedFrom: canonicalPath ? entry.knownsPath : null,
+          finalFileHash,
+          finalFrontmatterHash,
+          finalKnownsId: extractKnownsId(targetKnownsPath, finalContent),
+          syncError: null,
+        });
+      } catch (err) {
+        preparedAccepted.set(entry.knownsPath, {
+          targetPath: targetKnownsPath,
+          renamedFrom: null,
+          finalFileHash: entry.fileHash,
+          finalFrontmatterHash: entry.frontmatterHash,
+          finalKnownsId: null,
+          syncError: this.sanitizeError(err),
+        });
+      }
     }
 
     const conflictsSaved: ConflictBackupMeta[] = [];
@@ -2004,21 +2271,21 @@ export class MirrorEngine {
 
     this.spool.runMirrorTransaction(() => {
       for (const entry of dirtyEntries) {
-        const row = this.spool.getMirrorObject(bindingId, entry.file.knownsPath);
+        const row = this.spool.getMirrorObject(bindingId, entry.knownsPath);
         if (!row) continue;
-        const itemRes = resultByPath.get(entry.file.knownsPath);
+        const itemRes = resultByPath.get(entry.knownsPath);
 
         if (!itemRes) {
-          // Server omitted ack for this item: NEVER transition to in_sync!
+          const reason = pushRes.ok ? "missing_server_ack" : pushRes.error || "push_chunk_failed";
           const errState = transitionMirrorLocalState("pushing", {
             type: "operation_failed",
-            reason: "missing_server_ack",
+            reason,
           });
           this.spool.upsertMirrorObject({
             ...row,
             localState: errState,
             operationStartedAt: null,
-            lastError: "missing_server_ack",
+            lastError: reason,
             nowMs: doneNow,
           });
           rejectedCount += 1;
@@ -2026,39 +2293,80 @@ export class MirrorEngine {
         }
 
         if (itemRes.status === "accepted" || itemRes.status === "unchanged") {
+          if (entry.isDelete) {
+            transitionMirrorLocalState("pushing", {
+              type: "push_acked",
+              serverAckOk: true,
+            });
+            this.spool.deleteMirrorObject(bindingId, entry.knownsPath);
+            acceptedCount += 1;
+            continue;
+          }
+
+          const prep = preparedAccepted.get(entry.knownsPath);
+          if (prep?.syncError) {
+            const errState = transitionMirrorLocalState("pushing", {
+              type: "operation_failed",
+              reason: prep.syncError,
+            });
+            this.spool.upsertMirrorObject({
+              ...row,
+              localState: errState,
+              operationStartedAt: null,
+              lastError: prep.syncError,
+              nowMs: doneNow,
+            });
+            rejectedCount += 1;
+            continue;
+          }
+
           const syncedState = transitionMirrorLocalState("pushing", {
             type: "push_acked",
             serverAckOk: true,
           });
           const nextRev = Number(itemRes.dbRev ?? serverRev);
+          const finalPath = prep?.targetPath ?? entry.knownsPath;
+          const finalFileHash = prep?.finalFileHash ?? itemRes.fileHash ?? entry.fileHash;
+          const finalFrontmatterHash =
+            prep?.finalFrontmatterHash ?? itemRes.frontmatterHash ?? entry.frontmatterHash;
+
+          if (prep?.renamedFrom && prep.renamedFrom !== finalPath) {
+            this.spool.deleteMirrorObject(bindingId, prep.renamedFrom);
+          }
+
           this.spool.upsertMirrorObject({
             ...row,
+            knownsPath: finalPath,
             entityId: itemRes.entityId != null ? String(itemRes.entityId) : row.entityId,
+            knownsId: prep?.finalKnownsId ?? row.knownsId,
             localState: syncedState,
             serverSyncState: "active",
             dbRev: nextRev,
             baseDbRev: nextRev,
-            fileHash: entry.file.fileHash,
-            frontmatterHash: entry.file.frontmatterHash,
-            baseFileHash: entry.file.fileHash,
+            fileHash: finalFileHash,
+            frontmatterHash: finalFrontmatterHash,
+            baseFileHash: finalFileHash,
             operationStartedAt: null,
             lastError: null,
             nowMs: doneNow,
           });
           acceptedCount += 1;
         } else if (itemRes.status === "conflict" || itemRes.status === "stale") {
-          const backup = this.saveConflictBackup({
-            bindingId,
-            knownsPath: entry.file.knownsPath,
-            content: entry.file.canonicalContent,
-            fileHash: entry.file.fileHash,
-            frontmatterHash: entry.file.frontmatterHash,
-            conflictId: itemRes.conflictId ?? null,
-            conflictKind: itemRes.conflictKind || (itemRes.status === "stale" ? "stale_lock" : "dual_edit"),
-            baseDbRev: entry.change.baseDbRev,
-            baseFileHash: entry.change.baseFileHash ?? "",
-          });
-          conflictsSaved.push(backup);
+          if (!entry.isDelete) {
+            const backup = this.saveConflictBackup({
+              bindingId,
+              knownsPath: entry.knownsPath,
+              content: entry.canonicalContent,
+              fileHash: entry.fileHash,
+              frontmatterHash: entry.frontmatterHash,
+              conflictId: itemRes.conflictId != null ? String(itemRes.conflictId) : null,
+              conflictKind:
+                itemRes.conflictKind || (itemRes.status === "stale" ? "stale_lock" : "dual_edit"),
+              baseDbRev: entry.change.baseDbRev,
+              baseFileHash: entry.change.baseFileHash ?? "",
+            });
+            conflictsSaved.push(backup);
+          }
 
           const dirtyState = transitionMirrorLocalState("pushing", { type: "push_conflict" });
           this.spool.upsertMirrorObject({
@@ -2094,12 +2402,17 @@ export class MirrorEngine {
       this.spool.updateMirrorBindingSync(bindingId, {
         currentRev: Math.max(binding.currentRev, serverRev),
         lastPushAt: doneNow,
-        lastError: conflictCount > 0 || staleCount > 0 ? "push_conflict" : null,
+        lastError:
+          !pushRes.ok
+            ? pushRes.error || "push_chunk_failed"
+            : conflictCount > 0 || staleCount > 0
+              ? "push_conflict"
+              : null,
         nowMs: doneNow,
       });
     });
 
-    const ok = conflictCount === 0 && staleCount === 0 && rejectedCount === 0;
+    const ok = pushRes.ok && conflictCount === 0 && staleCount === 0 && rejectedCount === 0;
     return {
       ok,
       bindingId,
@@ -2112,7 +2425,15 @@ export class MirrorEngine {
       results: data.results,
       conflictsSaved,
       rejectedFiles: scan.rejected,
-      ...(ok ? {} : { error: conflictCount > 0 ? "mirror_push_conflict" : "mirror_push_incomplete" }),
+      ...(ok
+        ? {}
+        : {
+            error: !pushRes.ok
+              ? pushRes.error || "mirror_push_failed"
+              : conflictCount > 0
+                ? "mirror_push_conflict"
+                : "mirror_push_incomplete",
+          }),
     };
   }
 

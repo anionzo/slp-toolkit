@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,7 @@ import {
   MirrorSecurityError,
   MirrorStateError,
   normalizeCanonicalContent,
+  readSafeMirrorFile,
   resolveSafeMirrorTarget,
   transitionMirrorLocalState,
   validateKnownsPath,
@@ -209,24 +211,27 @@ describe("SQLite schema migration & canonical hashing (AC-1)", () => {
     }
   });
 
-  test("canonical hashing normalizes CRLF/CR/trailing LF and isolates YAML frontmatter", () => {
-    const crlf = "---\r\nid: T-1\r\ntitle: Demo\r\n---\r\nLine 1\r\nLine 2";
-    const lf = "---\nid: T-1\ntitle: Demo\n---\nLine 1\nLine 2\n";
-    const cr = "---\rid: T-1\rtitle: Demo\r---\rLine 1\rLine 2";
+  test("canonical hashing normalizes CRLF/CR/trailing LF, sorts frontmatter keys, and matches API serializer.ts", () => {
+    const crlf = "---\r\ntitle: Demo\r\nid: T-1\r\n---\r\nLine 1\r\nLine 2";
+    const lf = "---\ntitle: Demo\nid: T-1\n---\nLine 1\nLine 2\n";
+    const cr = "---\rtitle: Demo\rid: T-1\r---\rLine 1\rLine 2";
+    const sorted = "---\nid: \"T-1\"\ntitle: \"Demo\"\n---\nLine 1\nLine 2\n";
 
     const h1 = computeCanonicalHashes(crlf);
     const h2 = computeCanonicalHashes(lf);
     const h3 = computeCanonicalHashes(cr);
+    const hSorted = computeCanonicalHashes(sorted);
 
     expect(h1.canonicalContent).toBe(lf);
     expect(h1.fileHash).toBe(h2.fileHash);
     expect(h3.fileHash).toBe(h2.fileHash);
-    expect(h1.frontmatterHash).toBe(sha256Hex("id: T-1\ntitle: Demo"));
+    expect(h1.frontmatterHash).toBe(sha256Hex('id: "T-1"\ntitle: "Demo"'));
     expect(h2.frontmatterHash).toBe(h1.frontmatterHash);
+    expect(hSorted.frontmatterHash).toBe(h1.frontmatterHash);
 
     const noFm = computeCanonicalHashes("# Just markdown\nbody");
     expect(noFm.frontmatterHash).toBe(sha256Hex(""));
-    expect(normalizeCanonicalContent("")).toBe("");
+    expect(normalizeCanonicalContent("")).toBe("\n");
 
     expect(entityTypeFromKnownsPath("tasks/T-1.md")).toBe("issue");
     expect(entityTypeFromKnownsPath("docs/spec.md")).toBe("document");
@@ -426,7 +431,7 @@ describe("Pull & pull/ack Atomicity and Failure Handling (AC-3 / AC-13)", () => 
 
       const items: MirrorPullItemDto[] = [
         {
-          objectId: 1,
+          objectId: crypto.randomUUID(),
           entityType: "issue",
           entityId: "10",
           knownsId: "ITSAP-10",
@@ -439,7 +444,7 @@ describe("Pull & pull/ack Atomicity and Failure Handling (AC-3 / AC-13)", () => 
           deletedAt: null,
         },
         {
-          objectId: 2,
+          objectId: crypto.randomUUID(),
           entityType: "document",
           entityId: "20",
           knownsId: "arch",
@@ -452,7 +457,7 @@ describe("Pull & pull/ack Atomicity and Failure Handling (AC-3 / AC-13)", () => 
           deletedAt: null,
         },
         {
-          objectId: 3,
+          objectId: crypto.randomUUID(),
           entityType: "memory",
           entityId: "30",
           knownsId: "mem-1",
@@ -465,7 +470,7 @@ describe("Pull & pull/ack Atomicity and Failure Handling (AC-3 / AC-13)", () => 
           deletedAt: null,
         },
         {
-          objectId: 4,
+          objectId: crypto.randomUUID(),
           entityType: "decision",
           entityId: "40",
           knownsId: "dec-1",
@@ -530,6 +535,7 @@ describe("Pull & pull/ack Atomicity and Failure Handling (AC-3 / AC-13)", () => 
         const disk = fs.readFileSync(path.join(knownsRoot, item.knownsPath), "utf8");
         expect(disk).toBe(item.content);
         const obj = spool.getMirrorObject(1, item.knownsPath);
+        expect(obj?.objectId).toBe(item.objectId);
         expect(obj?.localState).toBe("in_sync");
         expect(obj?.baseDbRev).toBe(4);
       }
@@ -556,7 +562,7 @@ describe("Pull & pull/ack Atomicity and Failure Handling (AC-3 / AC-13)", () => 
         lastPulledRev: 0,
         items: [
           {
-            objectId: 11,
+            objectId: crypto.randomUUID(),
             entityType: "issue",
             entityId: "11",
             knownsId: "T-1",
@@ -649,6 +655,8 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
       const localEdited = "---\nid: T-9\n---\nLocal edited work\n";
       const serverEdited = "---\nid: T-9\n---\nServer canonical v2\n";
       const serverHashes = computeCanonicalHashes(serverEdited);
+      const objUuid = crypto.randomUUID();
+      const conflictUuid = crypto.randomUUID();
 
       let pushedPayloads: MirrorPushChangeDto[] = [];
       let serverRev = 1;
@@ -665,7 +673,7 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
             lastPulledRev: 0,
             items: [
               {
-                objectId: 9,
+                objectId: objUuid,
                 entityType: "issue",
                 entityId: "900",
                 knownsId: "T-9",
@@ -701,7 +709,7 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
                 entityId: "900",
                 status: "conflict",
                 dbRev: 2,
-                conflictId: 77,
+                conflictId: conflictUuid,
                 conflictKind: "dual_edit",
                 dbSnapshot: serverEdited,
                 reason: "baseDbRev 1 < current dbRev 2",
@@ -751,13 +759,14 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
       const meta = JSON.parse(fs.readFileSync(saved.metaPath, "utf8"));
       expect(meta.bindingId).toBe(3);
       expect(meta.knownsPath).toBe("tasks/T-9.md");
-      expect(meta.conflictId).toBe(77);
+      expect(meta.conflictId).toBe(conflictUuid);
       expect(meta.conflictKind).toBe("dual_edit");
       expect(meta.baseDbRev).toBe(1);
       expect(meta.fileHash).toBe(computeCanonicalHashes(localEdited).fileHash);
 
-      // Verify local state stayed local_dirty + server_sync_state = conflicted (NOT in_sync, no auto-merge!)
+      // Verify local state stayed local_dirty + server_sync_state = conflicted and objectId UUID preserved
       const objAfterConflict = spool.getMirrorObject(3, "tasks/T-9.md");
+      expect(objAfterConflict?.objectId).toBe(objUuid);
       expect(objAfterConflict?.localState).toBe("local_dirty");
       expect(objAfterConflict?.serverSyncState).toBe("conflicted");
 
@@ -787,6 +796,8 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
       const spool = new DurableSpool({ dbPath: path.join(slpHome, "agentd", "spool.db") });
       const baseContent = "---\nid: T-del\n---\nOriginal\n";
       const localDraft = "---\nid: T-del\n---\nUnsaved local edits before delete\n";
+      const delObjUuid = crypto.randomUUID();
+      const delConflictUuid = crypto.randomUUID();
       let phase: "initial" | "tombstoned" = "initial";
 
       const fetchFn: FetchFn = async (input) => {
@@ -801,7 +812,7 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
               lastPulledRev: 0,
               items: [
                 {
-                  objectId: 41,
+                  objectId: delObjUuid,
                   entityType: "issue",
                   entityId: "401",
                   knownsId: "T-del",
@@ -824,7 +835,7 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
             lastPulledRev: 1,
             items: [
               {
-                objectId: 41,
+                objectId: delObjUuid,
                 entityType: "issue",
                 entityId: "401",
                 knownsId: "T-del",
@@ -858,7 +869,7 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
                   entityId: "401",
                   status: "conflict",
                   dbRev: 2,
-                  conflictId: 88,
+                  conflictId: delConflictUuid,
                   conflictKind: "delete_vs_edit",
                   reason: "object tombstoned on server",
                 },
@@ -933,7 +944,7 @@ describe("Explicit Push, Dual-Edit & Delete-vs-Edit Conflict Backup + Restore (A
             lastPulledRev: rev - 1,
             items: [
               {
-                objectId: 81,
+                objectId: crypto.randomUUID(),
                 entityType: "decision",
                 entityId: "801",
                 knownsId: "D-1",
@@ -1088,7 +1099,7 @@ describe("Local Path, Symlink, Binary, and Size Security (AC-5 / AC-22)", () => 
         if (url.pathname === "/pro/mirror/bindings/6/pull") {
           const itemMap: Record<typeof pullScenario, MirrorPullItemDto> = {
             traversal: {
-              objectId: 1,
+              objectId: crypto.randomUUID(),
               entityType: "issue",
               entityId: "1",
               knownsId: "evil",
@@ -1102,7 +1113,7 @@ describe("Local Path, Symlink, Binary, and Size Security (AC-5 / AC-22)", () => 
               deletedAt: null,
             },
             symlink: {
-              objectId: 2,
+              objectId: crypto.randomUUID(),
               entityType: "document",
               entityId: "2",
               knownsId: "sym",
@@ -1116,7 +1127,7 @@ describe("Local Path, Symlink, Binary, and Size Security (AC-5 / AC-22)", () => 
               deletedAt: null,
             },
             binary: {
-              objectId: 3,
+              objectId: crypto.randomUUID(),
               entityType: "issue",
               entityId: "3",
               knownsId: "bin",
@@ -1130,7 +1141,7 @@ describe("Local Path, Symlink, Binary, and Size Security (AC-5 / AC-22)", () => 
               deletedAt: null,
             },
             oversized: {
-              objectId: 4,
+              objectId: crypto.randomUUID(),
               entityType: "issue",
               entityId: "4",
               knownsId: "big",
@@ -1239,7 +1250,7 @@ describe("Per-Binding Serial Lock (AC-6, Invariant 6)", () => {
             lastPulledRev: 0,
             items: [
               {
-                objectId: 1,
+                objectId: crypto.randomUUID(),
                 entityType: "issue",
                 entityId: "1",
                 knownsId: "T-remote",
@@ -1344,7 +1355,7 @@ describe("Supervisor /sync/rev Trigger, mirrorLagMs Heartbeat & Watchdog (AC-7)"
           lastPulledRev: 0,
           items: [
             {
-              objectId: 100,
+              objectId: crypto.randomUUID(),
               entityType: "issue",
               entityId: "100",
               knownsId: "T-10",
@@ -1536,7 +1547,7 @@ describe("CLI mirror pull|push|status|reconcile & cloud.json mirrorBindings (AC-
             lastPulledRev: 0,
             items: [
               {
-                objectId: 70,
+                objectId: crypto.randomUUID(),
                 entityType: "issue",
                 entityId: "700",
                 knownsId: "CLI-1",
@@ -1668,6 +1679,493 @@ describe("CLI mirror pull|push|status|reconcile & cloud.json mirrorBindings (AC-
       expect(recJson.currentRev).toBe(2);
     } finally {
       server.stop(true);
+      cleanup();
+    }
+  });
+});
+
+describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", () => {
+  test("B1: migrates legacy INTEGER object_id to TEXT without data loss, preserves UUIDs without NaN, and passes UUID to resolveMirrorConflict & status filter to listMirrorConflicts", async () => {
+    const { slpHome, repoDir, knownsRoot, cleanup } = makeTempDirs("slp-mirror-b1-");
+    const dbPath = path.join(slpHome, "agentd", "spool.db");
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+
+    try {
+      // Seed a legacy rev-1 SQLite DB where mirror_objects.object_id was INTEGER
+      const legacy = new Database(dbPath, { create: true });
+      legacy.exec(`
+        CREATE TABLE mirror_bindings (
+          binding_id INTEGER PRIMARY KEY,
+          project_key TEXT NOT NULL,
+          repo_path TEXT NOT NULL,
+          knowns_root TEXT NOT NULL,
+          branch TEXT NOT NULL DEFAULT 'main',
+          last_pulled_rev INTEGER NOT NULL DEFAULT 0,
+          current_rev INTEGER NOT NULL DEFAULT 0,
+          last_pull_at INTEGER,
+          last_push_at INTEGER,
+          last_reconcile_at INTEGER,
+          last_error TEXT,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE mirror_objects (
+          binding_id INTEGER NOT NULL,
+          knowns_path TEXT NOT NULL,
+          object_id INTEGER,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT,
+          knowns_id TEXT,
+          local_state TEXT NOT NULL DEFAULT 'in_sync',
+          server_sync_state TEXT NOT NULL DEFAULT 'active',
+          db_rev INTEGER NOT NULL DEFAULT 0,
+          base_db_rev INTEGER NOT NULL DEFAULT 0,
+          file_hash TEXT NOT NULL DEFAULT '',
+          frontmatter_hash TEXT NOT NULL DEFAULT '',
+          base_file_hash TEXT NOT NULL DEFAULT '',
+          last_operation TEXT,
+          operation_started_at INTEGER,
+          last_error TEXT,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (binding_id, knowns_path)
+        );
+      `);
+      legacy
+        .query(
+          `INSERT INTO mirror_bindings (binding_id, project_key, repo_path, knowns_root, updated_at)
+           VALUES (1, 'ITSAP', ?, ?, 1000)`,
+        )
+        .run(repoDir, knownsRoot);
+      legacy
+        .query(
+          `INSERT INTO mirror_objects
+             (binding_id, knowns_path, object_id, entity_type, entity_id, knowns_id, local_state, server_sync_state, db_rev, base_db_rev, updated_at)
+           VALUES (1, 'tasks/old.md', 42, 'issue', '10', 'OLD-1', 'in_sync', 'active', 1, 1, 1000)`,
+        )
+        .run();
+      legacy.close();
+
+      // Reopen via DurableSpool -> migrates object_id column from INTEGER to TEXT losslessly
+      const spool = new DurableSpool({ dbPath });
+      const migratedRow = spool.getMirrorObject(1, "tasks/old.md");
+      expect(migratedRow?.objectId).toBe("42");
+
+      // Store real UUID string -> must persist cleanly without NaN!
+      const objUuid = crypto.randomUUID();
+      const conflictUuid = crypto.randomUUID();
+      spool.upsertMirrorObject({
+        bindingId: 1,
+        knownsPath: "tasks/uuid-task.md",
+        objectId: objUuid,
+        entityType: "issue",
+        entityId: "55",
+        knownsId: "PROJ-55",
+        localState: "in_sync",
+        serverSyncState: "active",
+        dbRev: 3,
+        baseDbRev: 3,
+        fileHash: "h1",
+        frontmatterHash: "fm1",
+        baseFileHash: "h1",
+        lastOperation: "pull",
+        operationStartedAt: null,
+        lastError: null,
+      });
+      const uuidRow = spool.getMirrorObject(1, "tasks/uuid-task.md");
+      expect(uuidRow?.objectId).toBe(objUuid);
+      expect(typeof uuidRow?.objectId).toBe("string");
+      spool.close();
+
+      // Verify schema column type is now TEXT
+      const verifyDb = new Database(dbPath);
+      const info = verifyDb.query("PRAGMA table_info(mirror_objects)").all() as Array<{
+        name: string;
+        type: string;
+      }>;
+      expect(info.find((c) => c.name === "object_id")?.type).toBe("TEXT");
+      verifyDb.close();
+
+      // Verify CloudClient.resolveMirrorConflict(uuid) and listMirrorConflicts(bindingId, status)
+      const seenUrls: string[] = [];
+      const client = makeCloudClient(async (input) => {
+        seenUrls.push(String(input));
+        if (String(input).includes("/resolve")) {
+          return Response.json({
+            conflict: { id: conflictUuid, bindingId: 1, knownsPath: "tasks/uuid-task.md", conflictKind: "dual_edit", status: "resolved" },
+            object: {},
+            currentRev: 4,
+            resurrected: false,
+          });
+        }
+        return Response.json({ items: [] });
+      });
+
+      const listRes = await client.listMirrorConflicts(1, "open");
+      expect(listRes.ok).toBe(true);
+      expect(seenUrls[0]).toBe("http://mirror.local/pro/mirror/bindings/1/conflicts?status=open");
+
+      const resolveRes = await client.resolveMirrorConflict(conflictUuid, {
+        resolution: "keep_server",
+      });
+      expect(resolveRes.ok).toBe(true);
+      expect(resolveRes.data?.conflict.id).toBe(conflictUuid);
+      expect(seenUrls[1]).toBe(
+        `http://mirror.local/pro/mirror/conflicts/${encodeURIComponent(conflictUuid)}/resolve`,
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("B3 & M2: push tasks/my-task.md with canonicalPath + canonicalContent renames local file cleanly and next push has 0 changes and no false conflict", async () => {
+    const { slpHome, repoDir, knownsRoot, cleanup } = makeTempDirs("slp-mirror-b3-m2-");
+    try {
+      const spool = new DurableSpool({ dbPath: path.join(slpHome, "agentd", "spool.db") });
+      fs.mkdirSync(path.join(knownsRoot, "tasks"), { recursive: true });
+      fs.mkdirSync(path.join(knownsRoot, "docs"), { recursive: true });
+
+      // User writes non-canonical filename & unsorted frontmatter
+      fs.writeFileSync(
+        path.join(knownsRoot, "tasks/my-task.md"),
+        "---\ntitle: My Task\n---\nInitial task body",
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(knownsRoot, "docs/spec.md"),
+        "---\ntitle: Spec\ndocKind: spec\n---\nSpec body",
+        "utf8",
+      );
+
+      const canonicalTask =
+        '---\nentityType: "issue"\nid: 1\nknownsId: "PROJ-1"\ntitle: "My Task"\n---\n\nInitial task body\n';
+      const canonicalTaskHashes = computeCanonicalHashes(canonicalTask);
+      const canonicalDoc =
+        '---\ndocKind: "spec"\nentityType: "document"\nid: 2\nknownsId: "2"\ntitle: "Spec"\n---\n\nSpec body\n';
+      const canonicalDocHashes = computeCanonicalHashes(canonicalDoc);
+
+      let pushCalls = 0;
+      const seenChanges: MirrorPushChangeDto[][] = [];
+
+      const fetchFn: FetchFn = async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/pro/mirror/bindings/11/push") {
+          pushCalls += 1;
+          const body = JSON.parse(String(init?.body || "{}")) as { changes: MirrorPushChangeDto[] };
+          seenChanges.push(body.changes);
+          if (pushCalls === 1) {
+            return Response.json({
+              bindingId: 11,
+              currentRev: 2,
+              acceptedCount: 2,
+              conflictCount: 0,
+              staleCount: 0,
+              results: [
+                {
+                  knownsPath: "tasks/my-task.md",
+                  canonicalPath: "tasks/proj-1.md",
+                  entityType: "issue",
+                  entityId: "1",
+                  status: "accepted",
+                  dbRev: 2,
+                  fileHash: canonicalTaskHashes.fileHash,
+                  frontmatterHash: canonicalTaskHashes.frontmatterHash,
+                  canonicalContent: canonicalTask,
+                },
+                {
+                  knownsPath: "docs/spec.md",
+                  canonicalPath: "docs/spec.md",
+                  entityType: "document",
+                  entityId: "2",
+                  status: "accepted",
+                  dbRev: 2,
+                  fileHash: canonicalDocHashes.fileHash,
+                  frontmatterHash: canonicalDocHashes.frontmatterHash,
+                  canonicalContent: canonicalDoc,
+                },
+              ],
+            } satisfies MirrorPushResponseDto);
+          }
+          // Subsequent edit on canonicalized doc must carry exact canonical baseFileHash -> accepted!
+          const ch = body.changes[0];
+          expect(ch.baseFileHash).toBe(canonicalDocHashes.fileHash);
+          expect(ch.baseDbRev).toBe(2);
+          return Response.json({
+            bindingId: 11,
+            currentRev: 3,
+            acceptedCount: 1,
+            conflictCount: 0,
+            staleCount: 0,
+            results: [
+              {
+                knownsPath: ch.knownsPath,
+                entityType: ch.entityType,
+                entityId: "2",
+                status: "accepted",
+                dbRev: 3,
+                fileHash: ch.fileHash,
+                frontmatterHash: ch.frontmatterHash,
+              },
+            ],
+          } satisfies MirrorPushResponseDto);
+        }
+        return Response.json({}, { status: 404 });
+      };
+
+      const engine = new MirrorEngine({
+        slpHome,
+        spool,
+        cloudClient: makeCloudClient(fetchFn),
+      });
+      engine.registerBinding({
+        bindingId: 11,
+        projectKey: "PROJ",
+        repoPath: repoDir,
+        knownsRoot,
+      });
+
+      // 1. First push renames tasks/my-task.md -> tasks/proj-1.md and canonicalizes docs/spec.md in place
+      const res1 = await engine.pushBinding(11);
+      expect(res1.ok).toBe(true);
+      expect(res1.acceptedCount).toBe(2);
+      expect(fs.existsSync(path.join(knownsRoot, "tasks/my-task.md"))).toBe(false);
+      expect(fs.readFileSync(path.join(knownsRoot, "tasks/proj-1.md"), "utf8")).toBe(canonicalTask);
+      expect(fs.readFileSync(path.join(knownsRoot, "docs/spec.md"), "utf8")).toBe(canonicalDoc);
+
+      expect(spool.getMirrorObject(11, "tasks/my-task.md")).toBeNull();
+      const renamedObj = spool.getMirrorObject(11, "tasks/proj-1.md");
+      expect(renamedObj?.localState).toBe("in_sync");
+      expect(renamedObj?.baseFileHash).toBe(canonicalTaskHashes.fileHash);
+      expect(renamedObj?.knownsId).toBe("PROJ-1");
+
+      const docObj = spool.getMirrorObject(11, "docs/spec.md");
+      expect(docObj?.localState).toBe("in_sync");
+      expect(docObj?.baseFileHash).toBe(canonicalDocHashes.fileHash);
+
+      // 2. Immediate second push sends 0 changes (zero missing_server_ack, zero duplicate issues, zero false 409!)
+      const res2 = await engine.pushBinding(11);
+      expect(res2.ok).toBe(true);
+      expect(res2.pushedCount).toBe(0);
+      expect(pushCalls).toBe(1);
+
+      // 3. Edit docs/spec.md locally and push again -> sends exact server baseFileHash -> accepted!
+      fs.writeFileSync(path.join(knownsRoot, "docs/spec.md"), canonicalDoc + "\nAdded line\n", "utf8");
+      const res3 = await engine.pushBinding(11);
+      expect(res3.ok).toBe(true);
+      expect(res3.acceptedCount).toBe(1);
+      expect(pushCalls).toBe(2);
+
+      spool.close();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("M5: chunks push (>200), pull/ack (>500), and reconcile (>500) according to API batch caps", async () => {
+    const pushSizes: number[] = [];
+    const ackSizes: number[] = [];
+    const ackRevs: number[] = [];
+    const reconcileSizes: number[] = [];
+
+    const client = makeCloudClient(async (input, init) => {
+      const url = new URL(String(input));
+      const body = JSON.parse(String(init?.body || "{}"));
+      if (url.pathname === "/pro/mirror/bindings/20/push") {
+        const changes = body.changes as MirrorPushChangeDto[];
+        pushSizes.push(changes.length);
+        return Response.json({
+          bindingId: 20,
+          currentRev: pushSizes.length,
+          acceptedCount: changes.length,
+          conflictCount: 0,
+          staleCount: 0,
+          results: changes.map((c) => ({
+            knownsPath: c.knownsPath,
+            entityType: c.entityType,
+            status: "accepted",
+            dbRev: pushSizes.length,
+          })),
+        });
+      }
+      if (url.pathname === "/pro/mirror/bindings/20/pull/ack") {
+        const items = body.ackedItems as Array<{ dbRev: number }>;
+        ackSizes.push(items.length);
+        ackRevs.push(body.lastPulledRev);
+        return Response.json({
+          bindingId: 20,
+          lastPulledRev: body.lastPulledRev,
+          currentRev: 1200,
+          ackedCount: items.length,
+        });
+      }
+      if (url.pathname === "/pro/mirror/bindings/20/reconcile") {
+        const files = body.localFiles as unknown[];
+        reconcileSizes.push(files.length);
+        return Response.json({
+          bindingId: 20,
+          currentRev: 5,
+          created: 1,
+          updated: 2,
+          tombstoned: 0,
+          conflictsOpened: 0,
+          reconciledAt: "2026-12-09T10:00:00.000Z",
+        });
+      }
+      return Response.json({}, { status: 404 });
+    });
+
+    // 1. 450 push changes -> 3 requests (200 + 200 + 50)
+    const changes: MirrorPushChangeDto[] = Array.from({ length: 450 }, (_, i) => ({
+      entityType: "issue",
+      knownsPath: `tasks/t-${i}.md`,
+      baseDbRev: 0,
+      fileHash: `fh-${i}`,
+      frontmatterHash: `fm-${i}`,
+      content: `# Task ${i}\n`,
+    }));
+    const pushRes = await client.pushMirrorChanges(20, { changes });
+    expect(pushRes.ok).toBe(true);
+    expect(pushSizes).toEqual([200, 200, 50]);
+    expect(pushRes.data?.acceptedCount).toBe(450);
+    expect(pushRes.data?.results.length).toBe(450);
+
+    // 2. 1100 ackedItems -> 3 requests (500 + 500 + 100), final chunk sends full lastPulledRev
+    const ackedItems = Array.from({ length: 1100 }, (_, i) => ({
+      entityType: "issue" as const,
+      entityId: String(i),
+      knownsId: `T-${i}`,
+      knownsPath: `tasks/t-${i}.md`,
+      dbRev: i + 1,
+      fileHash: `fh-${i}`,
+      frontmatterHash: `fm-${i}`,
+      action: "upsert" as const,
+    }));
+    const ackRes = await client.ackMirrorPull(20, { lastPulledRev: 1200, ackedItems });
+    expect(ackRes.ok).toBe(true);
+    expect(ackSizes).toEqual([500, 500, 100]);
+    expect(ackRevs).toEqual([500, 1000, 1200]);
+    expect(ackRes.data?.ackedCount).toBe(1100);
+    expect(ackRes.data?.lastPulledRev).toBe(1200);
+
+    // 3. 1050 reconcile localFiles -> 3 requests (500 + 500 + 50)
+    const localFiles = Array.from({ length: 1050 }, (_, i) => ({
+      knownsPath: `docs/d-${i}.md`,
+      fileHash: `h-${i}`,
+    }));
+    const recRes = await client.reconcileMirrorBinding(20, { localFiles });
+    expect(recRes.ok).toBe(true);
+    expect(reconcileSizes).toEqual([500, 500, 50]);
+    expect(recRes.data?.created).toBe(3);
+    expect(recRes.data?.updated).toBe(6);
+  });
+
+  test("M5: pushBinding detects deleted local file and sends deleted: true, cleaning SQLite on accept", async () => {
+    const { slpHome, repoDir, knownsRoot, cleanup } = makeTempDirs("slp-mirror-local-del-");
+    try {
+      const spool = new DurableSpool({ dbPath: path.join(slpHome, "agentd", "spool.db") });
+      const content = "---\nid: T-rm\n---\nWill be deleted locally\n";
+      const hashes = computeCanonicalHashes(content);
+      const objUuid = crypto.randomUUID();
+      let sentChanges: MirrorPushChangeDto[] = [];
+
+      const fetchFn: FetchFn = async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/pro/mirror/bindings/21/pull") {
+          return Response.json({
+            bindingId: 21,
+            sinceRev: 0,
+            headRev: 1,
+            lastPulledRev: 0,
+            items: [
+              {
+                objectId: objUuid,
+                entityType: "issue",
+                entityId: "210",
+                knownsId: "T-rm",
+                knownsPath: "tasks/T-rm.md",
+                action: "upsert",
+                syncState: "active",
+                dbRev: 1,
+                fileHash: hashes.fileHash,
+                frontmatterHash: hashes.frontmatterHash,
+                content,
+                deletedAt: null,
+              },
+            ],
+          });
+        }
+        if (url.pathname === "/pro/mirror/bindings/21/pull/ack") {
+          return Response.json({ bindingId: 21, lastPulledRev: 1, currentRev: 1, ackedCount: 1 });
+        }
+        if (url.pathname === "/pro/mirror/bindings/21/push") {
+          const body = JSON.parse(String(init?.body || "{}")) as { changes: MirrorPushChangeDto[] };
+          sentChanges = body.changes;
+          return Response.json({
+            bindingId: 21,
+            currentRev: 2,
+            acceptedCount: 1,
+            conflictCount: 0,
+            staleCount: 0,
+            results: [
+              {
+                knownsPath: "tasks/T-rm.md",
+                entityType: "issue",
+                entityId: "210",
+                status: "accepted",
+                dbRev: 2,
+              },
+            ],
+          });
+        }
+        return Response.json({}, { status: 404 });
+      };
+
+      const engine = new MirrorEngine({
+        slpHome,
+        spool,
+        cloudClient: makeCloudClient(fetchFn),
+      });
+      engine.registerBinding({
+        bindingId: 21,
+        projectKey: "ITSAP",
+        repoPath: repoDir,
+        knownsRoot,
+      });
+
+      await engine.pullBinding(21);
+      expect(fs.existsSync(path.join(knownsRoot, "tasks/T-rm.md"))).toBe(true);
+
+      // Delete the tracked local file and push
+      fs.unlinkSync(path.join(knownsRoot, "tasks/T-rm.md"));
+      const pushRes = await engine.pushBinding(21);
+      expect(pushRes.ok).toBe(true);
+      expect(pushRes.acceptedCount).toBe(1);
+      expect(sentChanges.length).toBe(1);
+      expect(sentChanges[0].knownsPath).toBe("tasks/T-rm.md");
+      expect(sentChanges[0].deleted).toBe(true);
+      expect(sentChanges[0].baseDbRev).toBe(1);
+      expect(sentChanges[0].baseFileHash).toBe(hashes.fileHash);
+      expect(sentChanges[0].fileHash).toBe(hashes.fileHash);
+      expect(sentChanges[0].frontmatterHash).toBe(hashes.frontmatterHash);
+      expect(sentChanges[0].content).toBe("");
+      expect(spool.getMirrorObject(21, "tasks/T-rm.md")).toBeNull();
+
+      spool.close();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("MINOR: readSafeMirrorFile blocks leaf symlink at openSync via O_NOFOLLOW", () => {
+    const { baseDir, knownsRoot, cleanup } = makeTempDirs("slp-mirror-nofollow-");
+    try {
+      const outside = path.join(baseDir, "outside.md");
+      fs.writeFileSync(outside, "TOP_SECRET\n", "utf8");
+      fs.mkdirSync(path.join(knownsRoot, "tasks"), { recursive: true });
+      const leafLink = path.join(knownsRoot, "tasks", "leaf-link.md");
+      fs.symlinkSync(outside, leafLink);
+
+      const err = expectThrowsClass(() => readSafeMirrorFile(leafLink), MirrorSecurityError);
+      expect(err.code).toBe("symlink_not_allowed");
+    } finally {
       cleanup();
     }
   });
