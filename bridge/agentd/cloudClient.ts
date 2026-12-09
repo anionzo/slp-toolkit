@@ -6,6 +6,18 @@ import {
   type HeartbeatPayload,
   type HubIdentity,
   type InboxMessage,
+  type MirrorBindingDto,
+  type MirrorBindingStatusDto,
+  type MirrorConflictDto,
+  type MirrorPullAckItemDto,
+  type MirrorPullAckResponseDto,
+  type MirrorPullResponseDto,
+  type MirrorPushChangeDto,
+  type MirrorPushResponseDto,
+  type MirrorReconcileLocalFileDto,
+  type MirrorReconcileResponseDto,
+  type MirrorResolution,
+  type MirrorResolveResponseDto,
   type RegistryEventPayload,
   type ReportUploadPayload,
 } from "./types.ts";
@@ -383,5 +395,106 @@ export class CloudClient {
 
   async sendHeartbeat(payload: HeartbeatPayload): Promise<ApiResult> {
     return this.request("POST", `${this.hubBasePath()}/agentd/heartbeat`, payload);
+  }
+
+  async listMirrorBindings(projectKey: string): Promise<ApiResult<{ items: MirrorBindingDto[] }>> {
+    return this.request<{ items: MirrorBindingDto[] }>(
+      "GET",
+      `/projects/${encodeURIComponent(projectKey)}/pro/mirror/bindings`,
+    );
+  }
+
+  async createMirrorBinding(
+    projectKey: string,
+    body: {
+      hubId?: string;
+      repoPath: string;
+      knownsRoot: string;
+      branch?: string;
+      autoPushEnabled?: boolean;
+    },
+  ): Promise<ApiResult<MirrorBindingDto>> {
+    return this.request<MirrorBindingDto>(
+      "POST",
+      `/projects/${encodeURIComponent(projectKey)}/pro/mirror/bindings`,
+      { hubId: this.hubId, ...body },
+    );
+  }
+
+  async getMirrorBindingStatus(bindingId: number): Promise<ApiResult<MirrorBindingStatusDto>> {
+    return this.request<MirrorBindingStatusDto>(
+      "GET",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/status`,
+    );
+  }
+
+  async pullMirrorChanges(
+    bindingId: number,
+    body: { sinceRev?: number; includeContent?: boolean } = {},
+  ): Promise<ApiResult<MirrorPullResponseDto>> {
+    return this.request<MirrorPullResponseDto>(
+      "POST",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/pull`,
+      body,
+    );
+  }
+
+  async ackMirrorPull(
+    bindingId: number,
+    body: { lastPulledRev: number; ackedItems?: MirrorPullAckItemDto[] },
+  ): Promise<ApiResult<MirrorPullAckResponseDto>> {
+    return this.request<MirrorPullAckResponseDto>(
+      "POST",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/pull/ack`,
+      body,
+    );
+  }
+
+  /**
+   * Push local file changes to the server.
+   * Both HTTP 200 and HTTP 409 carrying a structured `results` payload are valid protocol responses.
+   */
+  async pushMirrorChanges(
+    bindingId: number,
+    body: { changes: MirrorPushChangeDto[] },
+  ): Promise<ApiResult<MirrorPushResponseDto>> {
+    const res = await this.request<MirrorPushResponseDto>(
+      "POST",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/push`,
+      body,
+    );
+    if (res.status === 409 && res.data && Array.isArray(res.data.results)) {
+      return { ok: true, status: 409, data: res.data };
+    }
+    return res;
+  }
+
+  async reconcileMirrorBinding(
+    bindingId: number,
+    body: { localFiles?: MirrorReconcileLocalFileDto[] } = {},
+  ): Promise<ApiResult<MirrorReconcileResponseDto>> {
+    return this.request<MirrorReconcileResponseDto>(
+      "POST",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/reconcile`,
+      body,
+    );
+  }
+
+  async listMirrorConflicts(bindingId: number): Promise<ApiResult<{ items: MirrorConflictDto[] }>> {
+    return this.request<{ items: MirrorConflictDto[] }>(
+      "GET",
+      `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/conflicts`,
+    );
+  }
+
+  async resolveMirrorConflict(
+    conflictId: number,
+    body: { resolution: MirrorResolution; mergedContent?: string },
+  ): Promise<ApiResult<MirrorResolveResponseDto>> {
+    return this.request<MirrorResolveResponseDto>(
+      "POST",
+      `/pro/mirror/conflicts/${encodeURIComponent(String(conflictId))}/resolve`,
+      body,
+    );
   }
 }

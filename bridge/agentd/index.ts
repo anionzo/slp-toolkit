@@ -2,15 +2,21 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CloudClient } from "./cloudClient.ts";
+import { MirrorEngine } from "./mirror.ts";
 import { resolvePaseoBin, resolveSlpScript } from "./processAdapter.ts";
+import { collectEnvSecrets } from "./redact.ts";
+import { DurableSpool } from "./spool.ts";
 import { AgentdSupervisor, readHealthSnapshot } from "./supervisor.ts";
 import {
   DEFAULT_MAX_REPORT_BYTES,
+  DEFAULT_MIRROR_OPERATION_TIMEOUT_MS,
   DEFAULT_RSS_WARN_BYTES,
   DEFAULT_RSS_WARN_DURATION_MS,
   DEFAULT_SPOOL_MAX_BYTES,
   type AgentdConfig,
   type HubIdentity,
+  type MirrorBindingConfig,
 } from "./types.ts";
 
 interface CloudFileConfig {
@@ -29,6 +35,8 @@ interface CloudFileConfig {
   rssWarnDurationMs?: number;
   maxReportBytes?: number;
   issueSessionTokens?: boolean;
+  mirrorBindings?: MirrorBindingConfig[];
+  mirrorOperationTimeoutMs?: number;
 }
 
 function readJson<T>(filePath: string, fallback: T): T {
@@ -39,8 +47,16 @@ function readJson<T>(filePath: string, fallback: T): T {
   }
 }
 
+export type MirrorCliSubcommand = "pull" | "push" | "status" | "reconcile";
+
 export interface ParsedCliArgs {
-  cmd: "start" | "status" | "help";
+  cmd: "start" | "status" | "mirror" | "help";
+  mirrorSubcmd?: MirrorCliSubcommand;
+  bindingId?: number;
+  repo: string;
+  knownsRoot: string;
+  project: string;
+  branch: string;
   once: boolean;
   json: boolean;
   team: string;
@@ -50,20 +66,52 @@ export interface ParsedCliArgs {
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const rawCmd = argv[0] || "help";
   const cmd: ParsedCliArgs["cmd"] =
-    rawCmd === "start" || rawCmd === "status" || rawCmd === "help" ? rawCmd : "help";
+    rawCmd === "start" || rawCmd === "status" || rawCmd === "mirror" || rawCmd === "help"
+      ? rawCmd
+      : "help";
   const opts: ParsedCliArgs = {
     cmd,
+    repo: "",
+    knownsRoot: "",
+    project: "",
+    branch: "",
     once: false,
     json: false,
     team: "",
     home: "",
   };
-  for (let i = 1; i < argv.length; i++) {
+
+  let startIdx = 1;
+  if (cmd === "mirror") {
+    const rawSub = argv[1] || "";
+    if (rawSub === "-h" || rawSub === "--help" || !rawSub) {
+      opts.cmd = "help";
+      return opts;
+    }
+    if (rawSub !== "pull" && rawSub !== "push" && rawSub !== "status" && rawSub !== "reconcile") {
+      throw new Error(`Unknown mirror subcommand: ${rawSub} (expected pull|push|status|reconcile)`);
+    }
+    opts.mirrorSubcmd = rawSub;
+    startIdx = 2;
+  }
+
+  for (let i = startIdx; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--once") opts.once = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--team") opts.team = argv[++i] || "";
     else if (arg === "--home") opts.home = argv[++i] || "";
+    else if (arg === "--binding") {
+      const rawVal = argv[++i] || "";
+      const num = Number(rawVal);
+      if (!Number.isInteger(num) || num <= 0) {
+        throw new Error(`Invalid --binding value: ${rawVal}`);
+      }
+      opts.bindingId = num;
+    } else if (arg === "--repo") opts.repo = argv[++i] || "";
+    else if (arg === "--knowns-root") opts.knownsRoot = argv[++i] || "";
+    else if (arg === "--project") opts.project = argv[++i] || "";
+    else if (arg === "--branch") opts.branch = argv[++i] || "";
     else if (arg === "-h" || arg === "--help") opts.cmd = "help";
     else throw new Error(`Unknown argument: ${arg}`);
   }
@@ -91,10 +139,35 @@ export function loadAgentdConfig(
   if (!teamId) throw new Error("Missing teamId (--team, SLP_CLOUD_TEAM_ID, or cloud.json.teamId)");
   if (!apiKey) throw new Error(`Missing API key in env ${keyEnv}`);
 
+  const mirrorBindings: MirrorBindingConfig[] = Array.isArray(cloudCfg.mirrorBindings)
+    ? cloudCfg.mirrorBindings
+        .filter(
+          (b): b is MirrorBindingConfig =>
+            Boolean(b) &&
+            Number.isInteger(Number(b.bindingId)) &&
+            Number(b.bindingId) > 0 &&
+            typeof b.repoPath === "string" &&
+            b.repoPath.length > 0 &&
+            typeof b.knownsRoot === "string" &&
+            b.knownsRoot.length > 0,
+        )
+        .map((b) => ({
+          bindingId: Number(b.bindingId),
+          projectKey: String(b.projectKey || "unknown"),
+          repoPath: b.repoPath,
+          knownsRoot: b.knownsRoot,
+          branch: b.branch ? String(b.branch) : undefined,
+        }))
+    : [];
+
   const defaultScopes = [`slpInbox:${teamId}`, `slpRegistry:${teamId}`];
-  const syncScopes = Array.isArray(cloudCfg.syncScopes) && cloudCfg.syncScopes.length > 0
-    ? cloudCfg.syncScopes
-    : defaultScopes;
+  const baseScopes =
+    Array.isArray(cloudCfg.syncScopes) && cloudCfg.syncScopes.length > 0
+      ? cloudCfg.syncScopes
+      : defaultScopes;
+  const syncScopes = [
+    ...new Set([...baseScopes, ...mirrorBindings.map((b) => `proMirror:${b.bindingId}`)]),
+  ];
 
   const config: AgentdConfig = {
     slpHome,
@@ -121,6 +194,12 @@ export function loadAgentdConfig(
     issueSessionTokens: cloudCfg.issueSessionTokens !== false,
     enableFsWatch: env.SLP_AGENTD_DISABLE_FS_WATCH !== "1",
     enableWs: env.SLP_AGENTD_DISABLE_WS !== "1",
+    mirrorBindings,
+    mirrorOperationTimeoutMs: Number(
+      env.SLP_MIRROR_OPERATION_TIMEOUT_MS ||
+        cloudCfg.mirrorOperationTimeoutMs ||
+        DEFAULT_MIRROR_OPERATION_TIMEOUT_MS,
+    ),
   };
 
   return { config, hub };
@@ -130,14 +209,128 @@ function printUsage(): void {
   console.log(
     "Usage:\n" +
       "  bun run bridge/agentd/index.ts start [--once] [--team <id>] [--home <dir>] [--json]\n" +
-      "  bun run bridge/agentd/index.ts status [--home <dir>] [--json]",
+      "  bun run bridge/agentd/index.ts status [--home <dir>] [--json]\n" +
+      "  bun run bridge/agentd/index.ts mirror pull|push|status|reconcile --binding <id> [--repo <path>] [--knowns-root <path>] [--home <dir>] [--team <id>] [--json]",
   );
+}
+
+async function runMirrorCli(args: ParsedCliArgs): Promise<void> {
+  if (!args.mirrorSubcmd) {
+    printUsage();
+    process.exitCode = 1;
+    return;
+  }
+  if (!args.bindingId) {
+    throw new Error("Missing required --binding <id> for mirror command");
+  }
+
+  const { config } = loadAgentdConfig({ home: args.home, team: args.team });
+  const knownSecrets = collectEnvSecrets(process.env, [config.apiKey]);
+  const spool = new DurableSpool({
+    dbPath: path.join(config.slpHome, "agentd", "spool.db"),
+    maxBytes: config.spoolMaxBytes,
+  });
+
+  try {
+    const cloudClient = new CloudClient({
+      apiUrl: config.apiUrl,
+      teamId: config.teamId,
+      hubId: config.hubId,
+      apiKey: config.apiKey,
+      knownSecrets,
+    });
+
+    const engine = new MirrorEngine({
+      slpHome: config.slpHome,
+      spool,
+      cloudClient,
+      operationTimeoutMs: config.mirrorOperationTimeoutMs,
+      knownSecrets,
+    });
+
+    if (config.mirrorBindings && config.mirrorBindings.length > 0) {
+      engine.syncConfigBindings(config.mirrorBindings);
+    }
+
+    if (args.repo || args.knownsRoot) {
+      const existing = spool.getMirrorBinding(args.bindingId);
+      const repoPath = args.repo || existing?.repoPath || "";
+      const knownsRoot =
+        args.knownsRoot || existing?.knownsRoot || (repoPath ? path.join(repoPath, ".knowns") : "");
+      if (!repoPath || !knownsRoot) {
+        throw new Error("Both --repo and --knowns-root (or existing binding) are required");
+      }
+      engine.registerBinding({
+        bindingId: args.bindingId,
+        projectKey: args.project || existing?.projectKey || "unknown",
+        repoPath,
+        knownsRoot,
+        branch: args.branch || existing?.branch || "main",
+      });
+    }
+
+    if (args.mirrorSubcmd === "pull") {
+      const res = await engine.pullBinding(args.bindingId);
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `mirror pull binding=${res.bindingId} ok=${res.ok} rev=${res.lastPulledRev}/${res.headRev} applied=${res.appliedCount} deleted=${res.deletedCount} backups=${res.conflictsPreserved.length}${res.error ? ` error=${res.error}` : ""}`,
+        );
+      }
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    if (args.mirrorSubcmd === "push") {
+      const res = await engine.pushBinding(args.bindingId);
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `mirror push binding=${res.bindingId} ok=${res.ok} pushed=${res.pushedCount} accepted=${res.acceptedCount} conflicts=${res.conflictCount} stale=${res.staleCount} rejected=${res.rejectedCount}${res.error ? ` error=${res.error}` : ""}`,
+        );
+      }
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    if (args.mirrorSubcmd === "reconcile") {
+      const res = await engine.reconcileBinding(args.bindingId);
+      if (args.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `mirror reconcile binding=${res.bindingId} ok=${res.ok} rev=${res.currentRev} created=${res.created} updated=${res.updated} tombstoned=${res.tombstoned} conflicts=${res.conflictsOpened}${res.error ? ` error=${res.error}` : ""}`,
+        );
+      }
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    const res = await engine.getBindingStatus(args.bindingId);
+    if (args.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(
+        `mirror status binding=${res.bindingId} ok=${res.ok} objects=${res.localObjectCount} lagRev=${res.lagRev} backups=${res.conflictBackups.length}${res.remoteError ? ` remoteError=${res.remoteError}` : ""}`,
+      );
+    }
+    if (!res.ok) process.exitCode = 1;
+  } finally {
+    spool.close();
+  }
 }
 
 async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.cmd === "help") {
     printUsage();
+    return;
+  }
+
+  if (args.cmd === "mirror") {
+    await runMirrorCli(args);
     return;
   }
 
