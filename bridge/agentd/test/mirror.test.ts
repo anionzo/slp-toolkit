@@ -1959,11 +1959,11 @@ describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", (
     }
   });
 
-  test("M5: chunks push (>200), pull/ack (>500), and reconcile (>500) according to API batch caps", async () => {
+  test("M5 / N2 / m2: chunks push (>200), pull/ack (>500 with 0 on non-final), and reconcile (>500 with partial + finalize)", async () => {
     const pushSizes: number[] = [];
     const ackSizes: number[] = [];
     const ackRevs: number[] = [];
-    const reconcileSizes: number[] = [];
+    const reconcilePayloads: Array<{ count: number; partial?: boolean; finalize?: boolean }> = [];
 
     const client = makeCloudClient(async (input, init) => {
       const url = new URL(String(input));
@@ -1997,16 +1997,20 @@ describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", (
         });
       }
       if (url.pathname === "/pro/mirror/bindings/20/reconcile") {
-        const files = body.localFiles as unknown[];
-        reconcileSizes.push(files.length);
+        const files = (body.localFiles ?? []) as unknown[];
+        reconcilePayloads.push({
+          count: files.length,
+          partial: body.partial,
+          finalize: body.finalize,
+        });
         return Response.json({
           bindingId: 20,
-          currentRev: 5,
-          created: 1,
-          updated: 2,
-          tombstoned: 0,
-          conflictsOpened: 0,
-          reconciledAt: "2026-12-09T10:00:00.000Z",
+          currentRev: body.finalize ? 9 : 5,
+          created: body.finalize ? 0 : 1,
+          updated: body.finalize ? 0 : 2,
+          tombstoned: body.finalize ? 4 : 0,
+          conflictsOpened: body.finalize ? 1 : 0,
+          reconciledAt: body.finalize ? "2026-12-09T10:05:00.000Z" : "2026-12-09T10:00:00.000Z",
         });
       }
       return Response.json({}, { status: 404 });
@@ -2027,7 +2031,7 @@ describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", (
     expect(pushRes.data?.acceptedCount).toBe(450);
     expect(pushRes.data?.results.length).toBe(450);
 
-    // 2. 1100 ackedItems -> 3 requests (500 + 500 + 100), final chunk sends full lastPulledRev
+    // 2. m2: 1100 ackedItems -> 3 requests (500 + 500 + 100); non-final chunks send lastPulledRev=0, only final sends headRev
     const ackedItems = Array.from({ length: 1100 }, (_, i) => ({
       entityType: "issue" as const,
       entityId: String(i),
@@ -2041,23 +2045,76 @@ describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", (
     const ackRes = await client.ackMirrorPull(20, { lastPulledRev: 1200, ackedItems });
     expect(ackRes.ok).toBe(true);
     expect(ackSizes).toEqual([500, 500, 100]);
-    expect(ackRevs).toEqual([500, 1000, 1200]);
+    expect(ackRevs).toEqual([0, 0, 1200]);
     expect(ackRes.data?.ackedCount).toBe(1100);
     expect(ackRes.data?.lastPulledRev).toBe(1200);
 
-    // 3. 1050 reconcile localFiles -> 3 requests (500 + 500 + 50)
+    // 3. N2: 1050 reconcile localFiles -> 3 partial:true chunks (500+500+50) + 1 finalize:true request
     const localFiles = Array.from({ length: 1050 }, (_, i) => ({
       knownsPath: `docs/d-${i}.md`,
       fileHash: `h-${i}`,
     }));
     const recRes = await client.reconcileMirrorBinding(20, { localFiles });
     expect(recRes.ok).toBe(true);
-    expect(reconcileSizes).toEqual([500, 500, 50]);
+    expect(reconcilePayloads).toEqual([
+      { count: 500, partial: true, finalize: undefined },
+      { count: 500, partial: true, finalize: undefined },
+      { count: 50, partial: true, finalize: undefined },
+      { count: 0, partial: undefined, finalize: true },
+    ]);
+    expect(recRes.data?.currentRev).toBe(9);
     expect(recRes.data?.created).toBe(3);
     expect(recRes.data?.updated).toBe(6);
+    expect(recRes.data?.tombstoned).toBe(4);
+    expect(recRes.data?.conflictsOpened).toBe(1);
+    expect(recRes.data?.reconciledAt).toBe("2026-12-09T10:05:00.000Z");
   });
 
-  test("M5: pushBinding detects deleted local file and sends deleted: true, cleaning SQLite on accept", async () => {
+  test("N2: reconcile >500 stops immediately and NEVER calls finalize when a partial chunk fails; <=500 sends single non-partial request", async () => {
+    const calls: Array<{ count: number; partial?: boolean; finalize?: boolean }> = [];
+    let failFirst = true;
+
+    const client = makeCloudClient(async (_input, init) => {
+      const body = JSON.parse(String(init?.body || "{}"));
+      calls.push({
+        count: Array.isArray(body.localFiles) ? body.localFiles.length : 0,
+        partial: body.partial,
+        finalize: body.finalize,
+      });
+      if (failFirst) {
+        return Response.json({ error: "db error on chunk 1" }, { status: 500 });
+      }
+      return Response.json({
+        bindingId: 22,
+        currentRev: 3,
+        created: 0,
+        updated: 1,
+        tombstoned: 0,
+        conflictsOpened: 0,
+        reconciledAt: "2026-12-09T10:10:00.000Z",
+      });
+    });
+
+    const files501 = Array.from({ length: 501 }, (_, i) => ({
+      knownsPath: `tasks/t-${i}.md`,
+      fileHash: `h-${i}`,
+    }));
+    const failRes = await client.reconcileMirrorBinding(22, { localFiles: files501 });
+    expect(failRes.ok).toBe(false);
+    // Only chunk 1 attempted; chunk 2 and finalize:true MUST NOT be sent
+    expect(calls).toEqual([{ count: 500, partial: true, finalize: undefined }]);
+
+    // <=500 sends a single normal request without partial/finalize
+    failFirst = false;
+    calls.length = 0;
+    const smallRes = await client.reconcileMirrorBinding(22, {
+      localFiles: files501.slice(0, 10),
+    });
+    expect(smallRes.ok).toBe(true);
+    expect(calls).toEqual([{ count: 10, partial: undefined, finalize: undefined }]);
+  });
+
+  test("M5 / m1: pushBinding detects deleted local file, retries after network failure (error+push), and cleans SQLite on accept", async () => {
     const { slpHome, repoDir, knownsRoot, cleanup } = makeTempDirs("slp-mirror-local-del-");
     try {
       const spool = new DurableSpool({ dbPath: path.join(slpHome, "agentd", "spool.db") });
@@ -2065,6 +2122,7 @@ describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", (
       const hashes = computeCanonicalHashes(content);
       const objUuid = crypto.randomUUID();
       let sentChanges: MirrorPushChangeDto[] = [];
+      let failPush = true;
 
       const fetchFn: FetchFn = async (input, init) => {
         const url = new URL(String(input));
@@ -2098,6 +2156,9 @@ describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", (
         if (url.pathname === "/pro/mirror/bindings/21/push") {
           const body = JSON.parse(String(init?.body || "{}")) as { changes: MirrorPushChangeDto[] };
           sentChanges = body.changes;
+          if (failPush) {
+            return Response.json({ error: "transient 503" }, { status: 503 });
+          }
           return Response.json({
             bindingId: 21,
             currentRev: 2,
@@ -2133,8 +2194,36 @@ describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", (
       await engine.pullBinding(21);
       expect(fs.existsSync(path.join(knownsRoot, "tasks/T-rm.md"))).toBe(true);
 
-      // Delete the tracked local file and push
+      // Seed an unrelated missing file stuck in error from a failed pull -> must NOT be pushed as deleted
+      spool.upsertMirrorObject({
+        bindingId: 21,
+        knownsPath: "tasks/T-pull-err.md",
+        objectId: crypto.randomUUID(),
+        entityType: "issue",
+        entityId: "211",
+        knownsId: "T-pull-err",
+        localState: "error",
+        serverSyncState: "active",
+        dbRev: 1,
+        baseDbRev: 0,
+        fileHash: "",
+        frontmatterHash: "",
+        baseFileHash: "",
+        lastOperation: "pull",
+        operationStartedAt: null,
+        lastError: "io_error",
+      });
+
+      // Delete the tracked local file; first push fails with 503 -> transitions to error with lastOperation='push'
       fs.unlinkSync(path.join(knownsRoot, "tasks/T-rm.md"));
+      const failRes = await engine.pushBinding(21);
+      expect(failRes.ok).toBe(false);
+      const errObj = spool.getMirrorObject(21, "tasks/T-rm.md");
+      expect(errObj?.localState).toBe("error");
+      expect(errObj?.lastOperation).toBe("push");
+
+      // m1: Second push after network recovery MUST retry deleted:true and remove row on accept
+      failPush = false;
       const pushRes = await engine.pushBinding(21);
       expect(pushRes.ok).toBe(true);
       expect(pushRes.acceptedCount).toBe(1);
@@ -2147,6 +2236,165 @@ describe("Review Rev 2 Regressions (B1, B3, M2, M5, O_NOFOLLOW, CloudClient)", (
       expect(sentChanges[0].frontmatterHash).toBe(hashes.frontmatterHash);
       expect(sentChanges[0].content).toBe("");
       expect(spool.getMirrorObject(21, "tasks/T-rm.md")).toBeNull();
+      // Pull-error row was untouched
+      expect(spool.getMirrorObject(21, "tasks/T-pull-err.md")?.localState).toBe("error");
+
+      spool.close();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("m2: pullBinding stores Math.max(headRev, ackRes.data.lastPulledRev) into SQLite", async () => {
+    const { slpHome, repoDir, knownsRoot, cleanup } = makeTempDirs("slp-mirror-m2-rev-");
+    try {
+      const spool = new DurableSpool({ dbPath: path.join(slpHome, "agentd", "spool.db") });
+      const content = "---\nid: M2-1\n---\nBody\n";
+      const hashes = computeCanonicalHashes(content);
+
+      const fetchFn: FetchFn = async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/pro/mirror/bindings/23/pull") {
+          return Response.json({
+            bindingId: 23,
+            sinceRev: 0,
+            headRev: 10,
+            lastPulledRev: 0,
+            items: [
+              {
+                objectId: crypto.randomUUID(),
+                entityType: "issue",
+                entityId: "230",
+                knownsId: "M2-1",
+                knownsPath: "tasks/M2-1.md",
+                action: "upsert",
+                syncState: "active",
+                dbRev: 10,
+                fileHash: hashes.fileHash,
+                frontmatterHash: hashes.frontmatterHash,
+                content,
+                deletedAt: null,
+              },
+            ],
+          });
+        }
+        if (url.pathname === "/pro/mirror/bindings/23/pull/ack") {
+          // Server reports a higher lastPulledRev (e.g. from concurrent tombstone rev bump)
+          return Response.json({ bindingId: 23, lastPulledRev: 15, currentRev: 15, ackedCount: 1 });
+        }
+        return Response.json({}, { status: 404 });
+      };
+
+      const engine = new MirrorEngine({
+        slpHome,
+        spool,
+        cloudClient: makeCloudClient(fetchFn),
+      });
+      engine.registerBinding({
+        bindingId: 23,
+        projectKey: "ITSAP",
+        repoPath: repoDir,
+        knownsRoot,
+      });
+
+      const res = await engine.pullBinding(23);
+      expect(res.ok).toBe(true);
+      expect(res.lastPulledRev).toBe(15);
+      expect(spool.getMirrorBinding(23)?.lastPulledRev).toBe(15);
+      expect(spool.getMirrorBinding(23)?.currentRev).toBe(15);
+
+      spool.close();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("m3: case-only canonicalPath rename (tasks/MIR-1.md -> tasks/mir-1.md) preserves target on both standard and case-insensitive FS", async () => {
+    const { slpHome, repoDir, knownsRoot, cleanup } = makeTempDirs("slp-mirror-m3-case-");
+    try {
+      const spool = new DurableSpool({ dbPath: path.join(slpHome, "agentd", "spool.db") });
+      fs.mkdirSync(path.join(knownsRoot, "tasks"), { recursive: true });
+      const upperPath = path.join(knownsRoot, "tasks/MIR-1.md");
+      const lowerPath = path.join(knownsRoot, "tasks/mir-1.md");
+      const canonical = '---\nentityType: "issue"\nid: 1\nknownsId: "MIR-1"\n---\n\nCanonical body\n';
+      const canonicalHashes = computeCanonicalHashes(canonical);
+
+      const fetchFn: FetchFn = async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/pro/mirror/bindings/24/push") {
+          return Response.json({
+            bindingId: 24,
+            currentRev: 2,
+            acceptedCount: 1,
+            conflictCount: 0,
+            staleCount: 0,
+            results: [
+              {
+                knownsPath: "tasks/MIR-1.md",
+                canonicalPath: "tasks/mir-1.md",
+                entityType: "issue",
+                entityId: "1",
+                status: "accepted",
+                dbRev: 2,
+                fileHash: canonicalHashes.fileHash,
+                frontmatterHash: canonicalHashes.frontmatterHash,
+                canonicalContent: canonical,
+              },
+            ],
+          } satisfies MirrorPushResponseDto);
+        }
+        return Response.json({}, { status: 404 });
+      };
+
+      // Part A: standard filesystem -> lowerPath exists with canonical content
+      fs.writeFileSync(upperPath, "---\ntitle: MIR 1\n---\nCanonical body\n", "utf8");
+      const engineStd = new MirrorEngine({
+        slpHome,
+        spool,
+        cloudClient: makeCloudClient(fetchFn),
+      });
+      engineStd.registerBinding({
+        bindingId: 24,
+        projectKey: "MIR",
+        repoPath: repoDir,
+        knownsRoot,
+      });
+
+      const stdRes = await engineStd.pushBinding(24);
+      expect(stdRes.ok).toBe(true);
+      expect(fs.existsSync(lowerPath)).toBe(true);
+      expect(fs.readFileSync(lowerPath, "utf8")).toBe(canonical);
+      expect(spool.getMirrorObject(24, "tasks/mir-1.md")?.localState).toBe("in_sync");
+
+      // Part B: simulate case-insensitive FS where MIR-1.md and mir-1.md resolve to the SAME physical inode
+      spool.deleteMirrorObject(24, "tasks/mir-1.md");
+      fs.unlinkSync(lowerPath);
+      fs.writeFileSync(upperPath, "---\ntitle: MIR 1\n---\nOriginal\n", "utf8");
+      let unlinkCalls = 0;
+
+      const engineCaseInsensitive = new MirrorEngine({
+        slpHome,
+        spool,
+        cloudClient: makeCloudClient(fetchFn),
+        // Simulate case-insensitive FS: writing to lowerPath overwrites upperPath in place and exposes same inode
+        writeFileFn: (_targetPath, content) => {
+          fs.writeFileSync(upperPath, content, "utf8");
+          // Hard-link lowerPath -> upperPath so both paths have identical (dev, ino) just like APFS/NTFS
+          const linkSync = (fs as unknown as { linkSync: (a: string, b: string) => void }).linkSync;
+          linkSync(upperPath, lowerPath);
+        },
+        unlinkFileFn: (p) => {
+          unlinkCalls += 1;
+          fs.unlinkSync(p);
+        },
+      });
+
+      const ciRes = await engineCaseInsensitive.pushBinding(24);
+      expect(ciRes.ok).toBe(true);
+      // MUST NOT unlink when oldPath and canonicalPath point to the same physical file!
+      expect(unlinkCalls).toBe(0);
+      expect(fs.existsSync(lowerPath)).toBe(true);
+      expect(fs.readFileSync(lowerPath, "utf8")).toBe(canonical);
 
       spool.close();
     } finally {

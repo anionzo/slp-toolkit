@@ -801,6 +801,32 @@ export function readSafeMirrorFile(
   };
 }
 
+function isSamePhysicalFile(
+  oldAbsPath: string,
+  newAbsPath: string,
+  oldKnownsPath: string,
+  newKnownsPath: string,
+): boolean {
+  const caseFoldMatch = oldKnownsPath.toLowerCase() === newKnownsPath.toLowerCase();
+  try {
+    const oldStat = fs.lstatSync(oldAbsPath) as fs.Stats & { ino?: number; dev?: number };
+    const newStat = fs.lstatSync(newAbsPath) as fs.Stats & { ino?: number; dev?: number };
+    const hasValidInodes =
+      typeof oldStat.ino === "number" &&
+      typeof newStat.ino === "number" &&
+      typeof oldStat.dev === "number" &&
+      typeof newStat.dev === "number" &&
+      oldStat.ino > 0 &&
+      newStat.ino > 0;
+    if (hasValidInodes) {
+      return oldStat.ino === newStat.ino && oldStat.dev === newStat.dev;
+    }
+    return caseFoldMatch;
+  } catch {
+    return caseFoldMatch;
+  }
+}
+
 export function writeFileAtomicSafe(targetPath: string, content: string, rootReal: string): void {
   const parentDir = path.dirname(targetPath);
   const parentSt = fs.lstatSync(parentDir);
@@ -1526,9 +1552,10 @@ export class MirrorEngine {
             error,
           };
         }
-        const finalRev = Math.max(headRev, Number(ackRes.data?.currentRev ?? headRev));
+        const nextPulledRev = Math.max(headRev, Number(ackRes.data?.lastPulledRev ?? headRev));
+        const finalRev = Math.max(nextPulledRev, Number(ackRes.data?.currentRev ?? nextPulledRev));
         this.spool.updateMirrorBindingSync(bindingId, {
-          lastPulledRev: headRev,
+          lastPulledRev: nextPulledRev,
           currentRev: finalRev,
           lastPullAt: this.nowMs(),
           lastError: null,
@@ -1539,7 +1566,7 @@ export class MirrorEngine {
           bindingId,
           sinceRev,
           headRev,
-          lastPulledRev: headRev,
+          lastPulledRev: nextPulledRev,
           acked: true,
           appliedCount: 0,
           deletedCount: 0,
@@ -1810,6 +1837,7 @@ export class MirrorEngine {
 
     // Step 4: Commit pulling -> in_sync (or remove tombstoned row) atomically in SQLite
     const ackNow = this.nowMs();
+    const nextPulledRev = Math.max(headRev, Number(ackRes.data?.lastPulledRev ?? headRev));
     this.spool.runMirrorTransaction(() => {
       for (const entry of pullingItems) {
         if (entry.replacedOldPath) {
@@ -1845,9 +1873,9 @@ export class MirrorEngine {
         });
       }
 
-      const finalRev = Math.max(headRev, Number(ackRes.data?.currentRev ?? headRev));
+      const finalRev = Math.max(nextPulledRev, Number(ackRes.data?.currentRev ?? nextPulledRev));
       this.spool.updateMirrorBindingSync(bindingId, {
-        lastPulledRev: headRev,
+        lastPulledRev: nextPulledRev,
         currentRev: finalRev,
         lastPullAt: ackNow,
         lastError: null,
@@ -1860,7 +1888,7 @@ export class MirrorEngine {
       bindingId,
       sinceRev,
       headRev,
-      lastPulledRev: headRev,
+      lastPulledRev: nextPulledRev,
       acked: true,
       appliedCount,
       deletedCount,
@@ -1992,7 +2020,7 @@ export class MirrorEngine {
         if (scannedPathSet.has(row.knownsPath) || rejectedPathSet.has(row.knownsPath)) continue;
         if (
           row.serverSyncState === "tombstoned" ||
-          row.localState === "error" ||
+          (row.localState === "error" && row.lastOperation !== "push") ||
           row.localState === "pulling" ||
           row.localState === "pushing"
         ) {
@@ -2228,7 +2256,15 @@ export class MirrorEngine {
             entry.knownsPath,
             { createRootIfMissing: false, createParents: false },
           );
-          if (oldTarget.exists) {
+          if (
+            oldTarget.exists &&
+            !isSamePhysicalFile(
+              oldTarget.targetPath,
+              destTarget.targetPath,
+              entry.knownsPath,
+              canonicalPath,
+            )
+          ) {
             this.unlinkFileFn(oldTarget.targetPath);
           }
         } else if (typeof itemRes.canonicalContent === "string" && finalContent !== entry.canonicalContent) {

@@ -472,8 +472,7 @@ export class CloudClient {
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
       const isLast = i === chunks.length - 1;
-      const chunkMaxRev = chunk.reduce((m, item) => Math.max(m, Number(item.dbRev || 0)), 0);
-      const chunkRev = isLast ? body.lastPulledRev : Math.min(body.lastPulledRev, chunkMaxRev);
+      const chunkRev = isLast ? body.lastPulledRev : 0;
       const res = await this.request<MirrorPullAckResponseDto>("POST", route, {
         lastPulledRev: chunkRev,
         ackedItems: chunk,
@@ -570,10 +569,15 @@ export class CloudClient {
 
   /**
    * Reconcile a binding, automatically chunking `localFiles` into batches of at most 500 files.
+   * When > 500 files, sends all chunks with `partial: true`, followed by one `{ localFiles: [], finalize: true }` request.
    */
   async reconcileMirrorBinding(
     bindingId: number,
-    body: { localFiles?: MirrorReconcileLocalFileDto[] } = {},
+    body: {
+      localFiles?: MirrorReconcileLocalFileDto[];
+      partial?: boolean;
+      finalize?: boolean;
+    } = {},
   ): Promise<ApiResult<MirrorReconcileResponseDto>> {
     const route = `/pro/mirror/bindings/${encodeURIComponent(String(bindingId))}/reconcile`;
     const localFiles = body.localFiles;
@@ -592,6 +596,7 @@ export class CloudClient {
     for (const chunk of chunks) {
       const res = await this.request<MirrorReconcileResponseDto>("POST", route, {
         localFiles: chunk,
+        partial: true,
       });
       if (!res.ok || !res.data) {
         return res;
@@ -603,6 +608,20 @@ export class CloudClient {
       conflictsOpened += Number(res.data.conflictsOpened ?? 0);
       reconciledAt = res.data.reconciledAt || reconciledAt;
     }
+
+    const fin = await this.request<MirrorReconcileResponseDto>("POST", route, {
+      localFiles: [],
+      finalize: true,
+    });
+    if (!fin.ok || !fin.data) {
+      return fin;
+    }
+    currentRev = Math.max(currentRev, Number(fin.data.currentRev ?? 0));
+    created += Number(fin.data.created ?? 0);
+    updated += Number(fin.data.updated ?? 0);
+    tombstoned += Number(fin.data.tombstoned ?? 0);
+    conflictsOpened += Number(fin.data.conflictsOpened ?? 0);
+    reconciledAt = fin.data.reconciledAt || reconciledAt;
 
     return {
       ok: true,
