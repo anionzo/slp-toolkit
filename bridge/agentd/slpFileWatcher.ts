@@ -681,6 +681,16 @@ export class SlpFileWatcher {
             },
           };
 
+          const spoolPayload = redactValue(
+            reportPayload as unknown as Record<string, unknown>,
+            this.knownSecrets,
+          );
+          // Redaction can expand secret assignments; enforce the server limit on the upload body.
+          if (Buffer.byteLength(String(spoolPayload.body ?? ""), "utf8") > this.maxReportBytes) {
+            result.reportsSkipped += 1;
+            continue;
+          }
+
           const now = this.nowMs();
           const enq = this.spool.enqueueReportWithUploadRecord(
             {
@@ -693,7 +703,7 @@ export class SlpFileWatcher {
             {
               kind: "report_upload",
               dedupKey: `report:${uploadDedupKey}`,
-              payload: redactValue(reportPayload as unknown as Record<string, unknown>, this.knownSecrets),
+              payload: spoolPayload,
               priority: 3, // high coordination priority
               nowMs: now,
             },

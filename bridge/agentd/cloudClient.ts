@@ -46,8 +46,8 @@ export interface ApiResult<T = unknown> {
 
 export interface EventsBatchAck {
   accepted: number;
-  duplicates?: number;
-  rejected?: Array<{ index: number; reason?: string }>;
+  duplicates: number;
+  rejected: Array<{ index: number; reason?: string }>;
 }
 
 export interface SessionTokenIssueRequest {
@@ -107,13 +107,26 @@ export function chunkScopes(
   return chunks;
 }
 
-function isValidEventsAck(data: unknown): data is EventsBatchAck {
-  return (
-    Boolean(data) &&
-    typeof data === "object" &&
-    !Array.isArray(data) &&
-    typeof (data as EventsBatchAck).accepted === "number"
-  );
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isValidEventsAck(data: unknown, chunkLength: number): data is EventsBatchAck {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  const ack = data as EventsBatchAck;
+  if (!isNonNegativeInteger(ack.accepted) || !isNonNegativeInteger(ack.duplicates)) return false;
+  if (!Array.isArray(ack.rejected)) return false;
+
+  const indexes = new Set<number>();
+  for (const rejection of ack.rejected) {
+    if (!rejection || typeof rejection !== "object" || Array.isArray(rejection)) return false;
+    if (!isNonNegativeInteger(rejection.index) || rejection.index >= chunkLength) return false;
+    if (indexes.has(rejection.index)) return false;
+    if (rejection.reason !== undefined && typeof rejection.reason !== "string") return false;
+    indexes.add(rejection.index);
+  }
+
+  return ack.accepted + ack.duplicates + ack.rejected.length === chunkLength;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -360,7 +373,7 @@ export class CloudClient {
       const res = await this.request<EventsBatchAck>("POST", `${this.hubBasePath()}/events`, {
         events: chunk,
       });
-      if (res.status !== 200 || !isValidEventsAck(res.data)) {
+      if (res.status !== 200 || !isValidEventsAck(res.data, chunk.length)) {
         return {
           ok: false,
           accepted,
@@ -372,12 +385,10 @@ export class CloudClient {
           error: res.error || `HTTP ${res.status} invalid events acknowledgment`,
         };
       }
-      accepted += Number(res.data.accepted || 0);
-      duplicates += Number(res.data.duplicates || 0);
-      if (Array.isArray(res.data.rejected)) {
-        for (const r of res.data.rejected) {
-          rejected.push({ index: uploadedCount + Number(r.index ?? 0), reason: r.reason });
-        }
+      accepted += res.data.accepted;
+      duplicates += res.data.duplicates;
+      for (const r of res.data.rejected) {
+        rejected.push({ index: uploadedCount + r.index, reason: r.reason });
       }
       uploadedCount += chunk.length;
     }

@@ -7,7 +7,7 @@ import { OutboxWatcher } from "../outboxWatcher.ts";
 import { matchesReportPattern, parseSixSectionReport, redactSecrets } from "../redact.ts";
 import { SlpFileWatcher } from "../slpFileWatcher.ts";
 import { computeBackoffMs, DurableSpool } from "../spool.ts";
-import type { HubIdentity, ReportUploadPayload } from "../types.ts";
+import { DEFAULT_MAX_REPORT_BYTES, type HubIdentity, type ReportUploadPayload } from "../types.ts";
 
 const HUB: HubIdentity = {
   hubId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -355,6 +355,42 @@ describe("SlpFileWatcher, 6-section report parser, and secret redaction (AC-7, N
       expect(payload.structuredPayload.issueKey).toBe("ITSAP-18");
       expect(payload.origin.agentId).toBe("agent-peer-1");
       expect(payload.structuredPayload.candidateSha).toBe("abc1234");
+    } finally {
+      spool.close();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects a report when redaction expands the upload body beyond 256 KiB", () => {
+    const home = makeTempDir("slp-report-redacted-limit-");
+    const dbPath = path.join(home, "agentd", "spool.db");
+    const inboxDir = path.join(home, "projects", "slp-toolkit", "inbox");
+    fs.mkdirSync(inboxDir, { recursive: true });
+
+    const suffix = "\npassword=aaaa";
+    const emptyReport = validSixSectionReport("");
+    const fillerLength =
+      DEFAULT_MAX_REPORT_BYTES - Buffer.byteLength(emptyReport + suffix, "utf8");
+    const report = validSixSectionReport("x".repeat(fillerLength) + suffix);
+    expect(Buffer.byteLength(report, "utf8")).toBe(DEFAULT_MAX_REPORT_BYTES);
+    expect(Buffer.byteLength(redactSecrets(report), "utf8")).toBeGreaterThan(
+      DEFAULT_MAX_REPORT_BYTES,
+    );
+    fs.writeFileSync(path.join(inboxDir, "boundary-report.md"), report, "utf8");
+
+    const spool = new DurableSpool({ dbPath });
+    try {
+      const watcher = new SlpFileWatcher({
+        slpHome: home,
+        spool,
+        hub: HUB,
+        sendPaths: true,
+        enableFsWatch: false,
+      });
+      const result = watcher.sweep();
+      expect(result.reportsCaptured).toBe(0);
+      expect(result.reportsSkipped).toBe(1);
+      expect(spool.claimReadyEvents("report_upload", 10).length).toBe(0);
     } finally {
       spool.close();
       fs.rmSync(home, { recursive: true, force: true });

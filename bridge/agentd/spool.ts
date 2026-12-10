@@ -490,6 +490,17 @@ export class DurableSpool {
     return Boolean(row);
   }
 
+  hasPendingEvents(kind: SpoolEventKind): boolean {
+    const row = this.db
+      .query(
+        `SELECT 1 FROM outbound_events
+         WHERE acked_at IS NULL AND corrupted = 0 AND dead_lettered_at IS NULL AND kind = ?
+         LIMIT 1`,
+      )
+      .get(kind);
+    return Boolean(row);
+  }
+
   claimReadyEvents(kind: SpoolEventKind, limit: number, nowMs?: number): OutboundEventRow[] {
     const now = nowMs ?? this.nowMs();
     const rows = this.db

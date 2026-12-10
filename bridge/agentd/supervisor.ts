@@ -551,8 +551,12 @@ export class AgentdSupervisor {
             if (rows.length < MAX_EVENTS_PER_BATCH || this.getState() === "stopping") break;
           }
 
-          // 2. Flush ready captured reports
-          if (!this.spool.isClosed() && this.getState() !== "stopping") {
+          // 2. Flush ready captured reports only after registry events have no pending rows.
+          if (
+            !this.spool.isClosed() &&
+            this.getState() !== "stopping" &&
+            !this.spool.hasPendingEvents("registry_event")
+          ) {
             const reportRows = this.spool.claimReadyEvents("report_upload", 50, this.nowMs());
             for (const row of reportRows) {
               if (this.spool.isClosed()) break;

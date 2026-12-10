@@ -119,8 +119,9 @@ async function createFixture(options: {
     advanceMs(ms: number) {
       now += ms;
     },
-    enqueue(key: string) {
+    enqueue(key: string, agentId?: string) {
       const payload = reportPayload(key);
+      if (agentId) payload.origin.agentId = agentId;
       supervisor.spool.enqueueReportWithUploadRecord(
         {
           dedupKey: key,
@@ -209,6 +210,122 @@ describe("spool upload dead-letter policy", () => {
       }
     });
   }
+
+  test("malformed zero-count event acknowledgment does not ack rows and can retry later", async () => {
+    let malformed = true;
+    const fixture = await createFixture({
+      prefix: "slp-deadletter-events-zero-ack-",
+      respond: () => Response.json({ id: "unused" }, { status: 201 }),
+      respondEvents: (body) => {
+        if (malformed) return Response.json({ accepted: 0, duplicates: 0, rejected: [] });
+        return Response.json({
+          accepted: Array.isArray((body as { events?: unknown[] }).events)
+            ? (body as { events: unknown[] }).events.length
+            : 0,
+          duplicates: 0,
+          rejected: [],
+        });
+      },
+    });
+
+    try {
+      fixture.enqueueEvent("zero-one");
+      fixture.enqueueEvent("zero-two");
+      await fixture.supervisor.flushSpoolOnce();
+      expect(fixture.eventUploads.length).toBe(1);
+      expect(fixture.supervisor.spool.getStats().spoolCount).toBe(2);
+      expect(fixture.supervisor.spool.listDeadLetterEvents().length).toBe(0);
+
+      malformed = false;
+      fixture.advanceMs(400_000);
+      await fixture.supervisor.flushSpoolOnce();
+      expect(fixture.eventUploads.length).toBe(2);
+      expect(fixture.supervisor.spool.getStats().spoolCount).toBe(0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("out-of-range rejected event index makes the chunk acknowledgment malformed", async () => {
+    let malformed = true;
+    const fixture = await createFixture({
+      prefix: "slp-deadletter-events-index99-",
+      respond: () => Response.json({ id: "unused" }, { status: 201 }),
+      respondEvents: (body) => {
+        if (malformed) {
+          return Response.json({
+            accepted: 1,
+            duplicates: 0,
+            rejected: [{ index: 99, reason: "impossible index" }],
+          });
+        }
+        return Response.json({
+          accepted: Array.isArray((body as { events?: unknown[] }).events)
+            ? (body as { events: unknown[] }).events.length
+            : 0,
+          duplicates: 0,
+          rejected: [],
+        });
+      },
+    });
+
+    try {
+      fixture.enqueueEvent("index-one");
+      fixture.enqueueEvent("index-two");
+      await fixture.supervisor.flushSpoolOnce();
+      expect(fixture.eventUploads.length).toBe(1);
+      expect(fixture.supervisor.spool.getStats().spoolCount).toBe(2);
+      expect(fixture.supervisor.spool.listDeadLetterEvents().length).toBe(0);
+
+      malformed = false;
+      fixture.advanceMs(400_000);
+      await fixture.supervisor.flushSpoolOnce();
+      expect(fixture.eventUploads.length).toBe(2);
+      expect(fixture.supervisor.spool.getStats().spoolCount).toBe(0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("pending registry events block report upload until the events are acked", async () => {
+    let failEvents = true;
+    const fixture = await createFixture({
+      prefix: "slp-deadletter-ordering-",
+      respond: () => Response.json({ id: "msg-accepted" }, { status: 201 }),
+      respondEvents: (body) => {
+        if (failEvents) return Response.json({ error: "temporary failure" }, { status: 500 });
+        return Response.json({
+          accepted: Array.isArray((body as { events?: unknown[] }).events)
+            ? (body as { events: unknown[] }).events.length
+            : 0,
+          duplicates: 0,
+          rejected: [],
+        });
+      },
+    });
+
+    try {
+      fixture.enqueueEvent("session-created", "agent-ordering");
+      fixture.enqueue("ordering-report", "agent-ordering");
+
+      await fixture.supervisor.flushSpoolOnce();
+      expect(fixture.eventUploads.length).toBe(1);
+      expect(fixture.uploads.length).toBe(0);
+
+      await fixture.supervisor.flushSpoolOnce();
+      expect(fixture.eventUploads.length).toBe(1);
+      expect(fixture.uploads.length).toBe(0);
+
+      failEvents = false;
+      fixture.advanceMs(2_000);
+      await fixture.supervisor.flushSpoolOnce();
+      expect(fixture.eventUploads.length).toBe(2);
+      expect(fixture.uploads.length).toBe(1);
+      expect(fixture.supervisor.spool.getStats().spoolCount).toBe(0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
 
   test("registry event HTTP 400 dead-letters the failed batch instead of retrying forever", async () => {
     const fixture = await createFixture({
@@ -311,7 +428,6 @@ describe("spool upload dead-letter policy", () => {
       await fixture.cleanup();
     }
   });
-
 
   test("quota enforcement never evicts a dead-lettered payload", () => {
     const home = makeTempDir("slp-deadletter-quota-");
