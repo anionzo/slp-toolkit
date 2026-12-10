@@ -46,15 +46,12 @@ export interface ApiResult<T = unknown> {
 
 export interface EventsBatchAck {
   accepted: number;
-  duplicates?: number;
-  rejected?: Array<{ index: number; reason?: string }>;
+  duplicates: number;
+  rejected: Array<{ index: number; reason?: string }>;
 }
 
 export interface SessionTokenIssueRequest {
-  agentId?: string;
-  role: string;
-  projectKey: string;
-  taskId?: string;
+  agentId: string;
   ttlSeconds?: number;
 }
 
@@ -110,19 +107,124 @@ export function chunkScopes(
   return chunks;
 }
 
-function isValidEventsAck(data: unknown): data is EventsBatchAck {
-  return (
-    Boolean(data) &&
-    typeof data === "object" &&
-    !Array.isArray(data) &&
-    typeof (data as EventsBatchAck).accepted === "number"
-  );
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isValidEventsAck(data: unknown, chunkLength: number): data is EventsBatchAck {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  const ack = data as EventsBatchAck;
+  if (!isNonNegativeInteger(ack.accepted) || !isNonNegativeInteger(ack.duplicates)) return false;
+  if (!Array.isArray(ack.rejected)) return false;
+
+  const indexes = new Set<number>();
+  for (const rejection of ack.rejected) {
+    if (!rejection || typeof rejection !== "object" || Array.isArray(rejection)) return false;
+    if (!isNonNegativeInteger(rejection.index) || rejection.index >= chunkLength) return false;
+    if (indexes.has(rejection.index)) return false;
+    if (rejection.reason !== undefined && typeof rejection.reason !== "string") return false;
+    indexes.add(rejection.index);
+  }
+
+  return ack.accepted + ack.duplicates + ack.rejected.length === chunkLength;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
+}
+
+function integerValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+}
+
+function copyMetadataValue(
+  metadata: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (value !== undefined && metadata[key] === undefined) metadata[key] = value;
+}
+
+/**
+ * Convert persisted report rows in legacy or current shape to the production inbox schema.
+ * The row and idempotency key stay untouched; only the request representation changes.
+ */
+export function sanitizeReportUploadPayload(input: unknown): ReportUploadPayload {
+  const source = isRecord(input) ? input : {};
+  const legacyOrigin = isRecord(source.origin) ? source.origin : {};
+  const legacyStructured = isRecord(source.structuredPayload) ? source.structuredPayload : {};
+  const metadata: Record<string, unknown> = isRecord(legacyStructured.metadata)
+    ? { ...legacyStructured.metadata }
+    : {};
+
+  copyMetadataValue(metadata, "project", stringValue(legacyOrigin.project));
+  copyMetadataValue(metadata, "role", stringValue(legacyOrigin.role));
+  copyMetadataValue(metadata, "agentName", stringValue(legacyOrigin.agentName));
+  copyMetadataValue(metadata, "fileSha256", stringValue(legacyOrigin.fileSha256));
+  copyMetadataValue(metadata, "fileSize", integerValue(legacyOrigin.fileSize));
+  copyMetadataValue(metadata, "baseSha", stringValue(legacyStructured.baseSha));
+  copyMetadataValue(metadata, "branch", stringValue(legacyStructured.branch));
+
+  const originAgentId = stringValue(legacyOrigin.agentId) ?? stringValue(legacyStructured.agentId);
+  if (
+    stringValue(legacyStructured.agentId) &&
+    stringValue(legacyStructured.agentId) !== originAgentId
+  ) {
+    copyMetadataValue(metadata, "structuredAgentId", stringValue(legacyStructured.agentId));
+  }
+
+  const structuredPayload: ReportUploadPayload["structuredPayload"] = {
+    ...(Array.isArray(legacyStructured.acceptanceCriteria)
+      ? { acceptanceCriteria: legacyStructured.acceptanceCriteria.filter((v) => typeof v === "string") }
+      : {}),
+    ...(stringValue(legacyStructured.candidateSha) ? { candidateSha: stringValue(legacyStructured.candidateSha) } : {}),
+    ...(stringValue(legacyStructured.reportPath) ? { reportPath: stringValue(legacyStructured.reportPath) } : {}),
+    ...(integerValue(legacyStructured.issueId) ? { issueId: integerValue(legacyStructured.issueId) } : {}),
+    ...(stringValue(legacyStructured.issueKey) ? { issueKey: stringValue(legacyStructured.issueKey) } : {}),
+    ...(stringValue(legacyStructured.conflictId) ? { conflictId: stringValue(legacyStructured.conflictId) } : {}),
+    ...(stringValue(legacyStructured.decisionId) ? { decisionId: stringValue(legacyStructured.decisionId) } : {}),
+    ...(stringValue(legacyStructured.taskRef) ? { taskRef: stringValue(legacyStructured.taskRef) } : {}),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+  };
+
+  const reportPath = stringValue(legacyOrigin.reportPath) ?? stringValue(legacyStructured.reportPath);
+  const taskRef = stringValue(legacyOrigin.taskRef) ?? stringValue(legacyStructured.taskRef);
+  const reportKind = stringValue(source.reportKind) ?? stringValue(legacyStructured.reportKind);
+
+  return {
+    ...(stringValue(source.projectKey) ? { projectKey: stringValue(source.projectKey) } : {}),
+    ...(stringValue(source.threadId) ? { threadId: stringValue(source.threadId) } : {}),
+    recipientType: source.recipientType as ReportUploadPayload["recipientType"],
+    recipientId: String(source.recipientId ?? ""),
+    kind: "report",
+    ...(reportKind ? { reportKind: reportKind as ReportUploadPayload["reportKind"] } : {}),
+    subject: String(source.subject ?? ""),
+    body: String(source.body ?? ""),
+    structuredPayload,
+    ...(stringValue(source.priority) ? { priority: source.priority as ReportUploadPayload["priority"] } : {}),
+    ...(stringValue(source.ttlPolicy) ? { ttlPolicy: source.ttlPolicy as ReportUploadPayload["ttlPolicy"] } : {}),
+    ...(integerValue(source.maxAttempts) ? { maxAttempts: integerValue(source.maxAttempts) } : {}),
+    idempotencyKey: String(source.idempotencyKey ?? ""),
+    origin: {
+      source: "agentd_file_capture",
+      ...(stringValue(legacyOrigin.machine) ? { machine: stringValue(legacyOrigin.machine) } : {}),
+      ...(stringValue(legacyOrigin.hubId) ? { hubId: stringValue(legacyOrigin.hubId) } : {}),
+      ...(originAgentId ? { agentId: originAgentId } : {}),
+      ...(taskRef ? { taskRef } : {}),
+      ...(reportPath ? { reportPath } : {}),
+    },
+  } as ReportUploadPayload;
 }
 
 export class CloudClient {
   private readonly baseUrl: string;
   private readonly teamId: string;
   private readonly hubId: string;
+  private readonly leaseOwner: string;
   private readonly apiKey: string;
   private readonly secrets: readonly string[];
   private readonly timeoutMs: number;
@@ -132,6 +234,7 @@ export class CloudClient {
     this.baseUrl = options.apiUrl.replace(/\/+$/, "");
     this.teamId = String(options.teamId);
     this.hubId = String(options.hubId);
+    this.leaseOwner = `agentd:${this.hubId}`;
     this.apiKey = options.apiKey;
     this.secrets = [...new Set([options.apiKey, ...(options.knownSecrets ?? [])].filter(Boolean))];
     this.timeoutMs = options.timeoutMs ?? 30_000;
@@ -244,11 +347,20 @@ export class CloudClient {
     duplicates: number;
     rejected: Array<{ index: number; reason?: string }>;
     uploadedCount: number;
+    failedCount: number;
     status: number;
     error?: string;
   }> {
     if (events.length === 0) {
-      return { ok: true, accepted: 0, duplicates: 0, rejected: [], uploadedCount: 0, status: 200 };
+      return {
+        ok: true,
+        accepted: 0,
+        duplicates: 0,
+        rejected: [],
+        uploadedCount: 0,
+        failedCount: 0,
+        status: 200,
+      };
     }
 
     const chunks = chunkEvents(events);
@@ -261,28 +373,27 @@ export class CloudClient {
       const res = await this.request<EventsBatchAck>("POST", `${this.hubBasePath()}/events`, {
         events: chunk,
       });
-      if (res.status !== 200 || !isValidEventsAck(res.data)) {
+      if (res.status !== 200 || !isValidEventsAck(res.data, chunk.length)) {
         return {
           ok: false,
           accepted,
           duplicates,
           rejected,
           uploadedCount,
+          failedCount: chunk.length,
           status: res.status,
           error: res.error || `HTTP ${res.status} invalid events acknowledgment`,
         };
       }
-      accepted += Number(res.data.accepted || 0);
-      duplicates += Number(res.data.duplicates || 0);
-      if (Array.isArray(res.data.rejected)) {
-        for (const r of res.data.rejected) {
-          rejected.push({ index: uploadedCount + Number(r.index ?? 0), reason: r.reason });
-        }
+      accepted += res.data.accepted;
+      duplicates += res.data.duplicates;
+      for (const r of res.data.rejected) {
+        rejected.push({ index: uploadedCount + r.index, reason: r.reason });
       }
       uploadedCount += chunk.length;
     }
 
-    return { ok: true, accepted, duplicates, rejected, uploadedCount, status: 200 };
+    return { ok: true, accepted, duplicates, rejected, uploadedCount, failedCount: 0, status: 200 };
   }
 
   /**
@@ -329,15 +440,16 @@ export class CloudClient {
 
   async leaseInboxMessages(params: {
     limit?: number;
-    leaseSeconds?: number;
+    leaseTtlSeconds?: number;
   } = {}): Promise<ApiResult<{ messages: InboxMessage[] }>> {
     const res = await this.request<{ messages?: InboxMessage[]; items?: InboxMessage[] }>(
       "POST",
       `${this.inboxBasePath()}/delivery/lease`,
       {
         hubId: this.hubId,
+        leaseOwner: this.leaseOwner,
         limit: params.limit ?? 20,
-        leaseSeconds: params.leaseSeconds ?? 120,
+        leaseTtlSeconds: params.leaseTtlSeconds ?? 120,
       },
     );
     if (!res.ok) return { ok: false, status: res.status, error: res.error };
@@ -353,22 +465,17 @@ export class CloudClient {
     return this.request("POST", `${this.inboxBasePath()}/delivery/begin`, {
       hubId: this.hubId,
       messageId: params.messageId,
+      leaseOwner: this.leaseOwner,
       leaseToken: params.leaseToken,
     });
   }
 
-  async ackDelivery(params: {
-    messageId: string;
-    leaseToken: string;
-    duplicate?: boolean;
-    spawnedAgentId?: string;
-  }): Promise<ApiResult> {
+  async ackDelivery(params: { messageId: string; leaseToken: string }): Promise<ApiResult> {
     return this.request("POST", `${this.inboxBasePath()}/delivery/ack`, {
       hubId: this.hubId,
       messageId: params.messageId,
+      leaseOwner: this.leaseOwner,
       leaseToken: params.leaseToken,
-      ...(params.duplicate ? { duplicate: true } : {}),
-      ...(params.spawnedAgentId ? { spawnedAgentId: params.spawnedAgentId } : {}),
     });
   }
 
@@ -376,19 +483,26 @@ export class CloudClient {
     messageId: string;
     leaseToken: string;
     permanent: boolean;
-    reason: string;
+    errorMessage: string;
+    errorCode?: string;
+    failureReason?: string;
+    retryAfterSeconds?: number;
   }): Promise<ApiResult> {
     return this.request("POST", `${this.inboxBasePath()}/delivery/release`, {
       hubId: this.hubId,
       messageId: params.messageId,
+      leaseOwner: this.leaseOwner,
       leaseToken: params.leaseToken,
       permanent: params.permanent,
-      reason: this.redact(params.reason).slice(0, 500),
+      ...(params.errorCode ? { errorCode: this.redact(params.errorCode).slice(0, 100) } : {}),
+      errorMessage: this.redact(params.errorMessage).slice(0, 1000),
+      ...(params.failureReason ? { failureReason: this.redact(params.failureReason).slice(0, 200) } : {}),
+      ...(params.retryAfterSeconds !== undefined ? { retryAfterSeconds: params.retryAfterSeconds } : {}),
     });
   }
 
   async uploadReportMessage(payload: ReportUploadPayload): Promise<ApiResult> {
-    return this.request("POST", `${this.inboxBasePath()}/messages`, payload);
+    return this.request("POST", `${this.inboxBasePath()}/messages`, sanitizeReportUploadPayload(payload));
   }
 
   async issueSessionToken(

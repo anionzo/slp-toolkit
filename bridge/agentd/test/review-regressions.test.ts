@@ -178,7 +178,7 @@ describe("B2: strict CLI arg validation before Bun.spawn", () => {
   });
 });
 
-describe("B3: secret redaction gaps and sessionToken redaction/revocation", () => {
+describe("B3: secret redaction gaps and unsupported pre-launch session tokens", () => {
   test("redacts quoted JSON, escaped JSON, URL credentials, Basic auth, and pro_slp_/slps_ tokens", () => {
     const sample = [
       '{"password":"myJsonPassword123","api_key":"myJsonApiKey456"}',
@@ -203,14 +203,15 @@ describe("B3: secret redaction gaps and sessionToken redaction/revocation", () =
     expect(redacted).toContain("Authorization: Basic [REDACTED]");
   });
 
-  test("dispatch failure redacts sessionToken from error and calls best-effort revokeSessionToken", async () => {
+  test("dispatch failure does not request a pre-launch session token and still redacts known secrets", async () => {
     const home = makeTempDir("slp-b3-revoke-");
     fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify({ demo: "/tmp/demo" }), "utf8");
     const spool = new DurableSpool({ dbPath: path.join(home, "agentd", "spool.db") });
 
     const leakedToken = "custom_unprefixed_session_secret_987654";
     const revokedCalls: Array<{ tokenId?: string }> = [];
-    const releases: Array<{ reason: string; permanent: boolean }> = [];
+    let tokenIssueCalls = 0;
+    const releases: Array<{ errorMessage: string; permanent: boolean }> = [];
 
     const server = Bun.serve({
       port: 0,
@@ -220,6 +221,7 @@ describe("B3: secret redaction gaps and sessionToken redaction/revocation", () =
         const body = req.method === "POST" ? await req.json() : {};
         if (url.pathname.endsWith("/delivery/begin")) return Response.json({ ok: true });
         if (url.pathname.endsWith("/session-tokens")) {
+          tokenIssueCalls += 1;
           return Response.json({ token: leakedToken, tokenId: "tok-revoke-1" });
         }
         if (url.pathname.endsWith("/session-tokens/revoke")) {
@@ -239,6 +241,7 @@ describe("B3: secret redaction gaps and sessionToken redaction/revocation", () =
       teamId: "1",
       hubId: HUB.hubId,
       apiKey: "itsap_machine_key_b3_test",
+      knownSecrets: [leakedToken],
     });
 
     const adapter = new ProcessAdapter({
@@ -256,7 +259,6 @@ describe("B3: secret redaction gaps and sessionToken redaction/revocation", () =
       spool,
       cloudClient,
       processAdapter: adapter,
-      issueSessionTokens: true,
     });
 
     try {
@@ -270,10 +272,11 @@ describe("B3: secret redaction gaps and sessionToken redaction/revocation", () =
       };
       const st = await engine.deliverMessage(msg);
       expect(st).toBe("released_permanent");
-      expect(revokedCalls).toEqual([{ tokenId: "tok-revoke-1" }]);
+      expect(tokenIssueCalls).toBe(0);
+      expect(revokedCalls).toEqual([]);
       expect(releases.length).toBe(1);
-      expect(releases[0].reason).not.toContain(leakedToken);
-      expect(releases[0].reason).toContain("[REDACTED]");
+      expect(releases[0].errorMessage).not.toContain(leakedToken);
+      expect(releases[0].errorMessage).toContain("[REDACTED]");
     } finally {
       server.stop(true);
       spool.close();
@@ -419,7 +422,7 @@ describe("B4: symlink escape containment, dead-letter durability, delta reads, a
       expect(payload.recipientType).toBe("session");
       expect(payload.recipientId).toBe("lead-m1");
       expect(payload.structuredPayload.issueKey).toBe("ITSAP-18");
-      expect(payload.structuredPayload.agentId).toBe("agent-m1");
+      expect(payload.origin.agentId).toBe("agent-m1");
     } finally {
       spool.close();
       fs.rmSync(root, { recursive: true, force: true });

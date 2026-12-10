@@ -60,7 +60,6 @@ export interface DispatchProjectRequest {
   parentAgentId?: string;
   role?: string;
   name?: string;
-  sessionToken?: string;
 }
 
 export type DispatchProjectResult =
@@ -163,7 +162,6 @@ export function sanitizeChildEnv(
     slpHome: string;
     keyEnv?: string;
     parentAgentId?: string;
-    sessionToken?: string;
     reportPath?: string;
   },
 ): Record<string, string> {
@@ -176,7 +174,6 @@ export function sanitizeChildEnv(
   }
   out.SLP_HOME = opts.slpHome;
   if (opts.parentAgentId) out.PASEO_AGENT_ID = opts.parentAgentId;
-  if (opts.sessionToken) out.PRO_SLP_SESSION_TOKEN = opts.sessionToken;
   if (opts.reportPath) out.SLP_DISPATCH_REPORT_PATH = opts.reportPath;
   return out;
 }
@@ -490,8 +487,6 @@ export class ProcessAdapter {
   }
 
   async dispatchProject(req: DispatchProjectRequest): Promise<DispatchProjectResult> {
-    const extraSecrets = req.sessionToken ? [req.sessionToken] : [];
-
     const allow = validateProjectAllowlist(this.slpHome, req.project);
     if (!allow.ok) {
       return { ok: false, permanent: true, reason: allow.reason };
@@ -537,7 +532,6 @@ export class ProcessAdapter {
       slpHome: this.slpHome,
       keyEnv: this.keyEnv,
       parentAgentId: req.parentAgentId,
-      sessionToken: req.sessionToken,
       reportPath: req.reportPath,
     });
 
@@ -549,7 +543,6 @@ export class ProcessAdapter {
     if (res.exitCode !== 0 || res.spawnError || res.timedOut) {
       const detail = this.redact(
         [res.spawnError, res.stderr, res.stdout].filter(Boolean).join(" ").trim(),
-        extraSecrets,
       ).slice(0, 500);
       return {
         ok: false,
@@ -570,7 +563,7 @@ export class ProcessAdapter {
       agentId,
       reportPath,
       assignmentFile,
-      stdout: this.redact(res.stdout, extraSecrets).slice(0, 1000),
+      stdout: this.redact(res.stdout).slice(0, 1000),
     };
   }
 }

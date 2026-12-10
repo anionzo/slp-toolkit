@@ -22,11 +22,18 @@ import {
   type HealthSnapshot,
   type HeartbeatPayload,
   type HubIdentity,
+  type OutboundEventRow,
   type RegistryEventPayload,
   type ReportUploadPayload,
 } from "./types.ts";
 
 export type LifecycleEvent = "start" | "ready" | "stop" | "stopped";
+
+export const MAX_UPLOAD_CLIENT_ERROR_ATTEMPTS = 3;
+
+export function isTransientUploadStatus(status: number): boolean {
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
 
 export function transitionLifecycle(
   current: DaemonLifecycleState,
@@ -274,7 +281,6 @@ export class AgentdSupervisor {
       spool: this.spool,
       cloudClient: this.cloudClient,
       processAdapter: this.processAdapter,
-      issueSessionTokens: deps.config.issueSessionTokens,
       onError: recordError,
       nowMs: this.nowMs,
     });
@@ -334,6 +340,8 @@ export class AgentdSupervisor {
       spoolBytes: 0,
       spoolCount: 0,
       spoolOldestAt: null,
+      spoolDeadLetterCount: 0,
+      spoolDeadLetterBytes: 0,
       degraded: rss.rssWarning,
       degradedReasons: rss.rssWarning ? ["rss_above_threshold_5m"] : [],
       wsState: this.paseoWs.getState(),
@@ -426,6 +434,8 @@ export class AgentdSupervisor {
       spoolBytes: spoolStats.spoolBytes,
       spoolCount: spoolStats.spoolCount,
       spoolOldestAt: spoolStats.spoolOldestAt,
+      spoolDeadLetterCount: spoolStats.spoolDeadLetterCount,
+      spoolDeadLetterBytes: spoolStats.spoolDeadLetterBytes,
       degraded,
       degradedReasons,
       wsState: this.paseoWs.getState(),
@@ -450,6 +460,53 @@ export class AgentdSupervisor {
     return { health, heartbeat };
   }
 
+  private markUploadFailure(
+    rows: readonly OutboundEventRow[],
+    status: number,
+    error: string,
+  ): void {
+    if (rows.length === 0) return;
+    if (status === 400 || status === 422) {
+      this.spool.markDeadLetter(rows.map((r) => r.id), "schema_validation", error, this.nowMs());
+      return;
+    }
+    if (status >= 400 && status < 500 && !isTransientUploadStatus(status)) {
+      const retryIds = rows
+        .filter((r) => r.attempts + 1 < MAX_UPLOAD_CLIENT_ERROR_ATTEMPTS)
+        .map((r) => r.id);
+      const deadLetterIds = rows
+        .filter((r) => r.attempts + 1 >= MAX_UPLOAD_CLIENT_ERROR_ATTEMPTS)
+        .map((r) => r.id);
+      if (retryIds.length > 0) this.spool.markRetry(retryIds, this.nowMs(), this.randomFn, error);
+      if (deadLetterIds.length > 0) {
+        this.spool.markDeadLetter(deadLetterIds, "client_error", error, this.nowMs());
+      }
+      return;
+    }
+    this.spool.markRetry(rows.map((r) => r.id), this.nowMs(), this.randomFn, error);
+  }
+
+  private ackEventRows(
+    rows: readonly OutboundEventRow[],
+    rejected: ReadonlyArray<{ index: number; reason?: string }>,
+  ): { ackedCount: number; rejectedCount: number } {
+    const rejectedIndexes = new Set(rejected.map((r) => r.index));
+    const ackIds = rows.filter((_, index) => !rejectedIndexes.has(index)).map((r) => r.id);
+    if (ackIds.length > 0) this.spool.markAcked(ackIds, this.nowMs());
+
+    let rejectedCount = 0;
+    for (const rejection of rejected) {
+      const row = rows[rejection.index];
+      if (!row) continue;
+      const error = redactSecrets(
+        rejection.reason || `registry event rejected at index ${rejection.index}`,
+        this.knownSecrets,
+      );
+      rejectedCount += this.spool.markDeadLetter([row.id], "event_rejected", error, this.nowMs());
+    }
+    return { ackedCount: ackIds.length, rejectedCount };
+  }
+
   async flushSpoolOnce(): Promise<{ eventsUploaded: number; reportsUploaded: number }> {
     if (this.flushing || !this.canAccessSpool()) return { eventsUploaded: 0, reportsUploaded: 0 };
     this.flushing = true;
@@ -471,42 +528,53 @@ export class AgentdSupervisor {
             if (this.spool.isClosed()) break;
 
             if (res.ok) {
-              this.spool.markAcked(rows.map((r) => r.id), this.nowMs());
-              eventsUploaded += rows.length;
+              const outcome = this.ackEventRows(rows, res.rejected);
+              eventsUploaded += outcome.ackedCount;
               this.lastSyncAt = new Date(this.nowMs()).toISOString();
-              this.lastError = null;
+              this.lastError =
+                outcome.rejectedCount > 0
+                  ? `${outcome.rejectedCount} registry event(s) dead-lettered after server rejection`
+                  : null;
             } else {
-              if (res.uploadedCount > 0) {
-                const ackedIds = rows.slice(0, res.uploadedCount).map((r) => r.id);
-                const retryIds = rows.slice(res.uploadedCount).map((r) => r.id);
-                this.spool.markAcked(ackedIds, this.nowMs());
-                this.spool.markRetry(retryIds, this.nowMs(), this.randomFn);
-                eventsUploaded += res.uploadedCount;
-              } else {
-                this.spool.markRetry(rows.map((r) => r.id), this.nowMs(), this.randomFn);
-              }
-              this.lastError = redactSecrets(res.error || `upload events HTTP ${res.status}`, this.knownSecrets);
+              const error = redactSecrets(res.error || `upload events HTTP ${res.status}`, this.knownSecrets);
+              const outcome = this.ackEventRows(rows.slice(0, res.uploadedCount), res.rejected);
+              eventsUploaded += outcome.ackedCount;
+              this.markUploadFailure(
+                rows.slice(res.uploadedCount, res.uploadedCount + res.failedCount),
+                res.status,
+                error,
+              );
+              this.lastError = error;
               break;
             }
 
             if (rows.length < MAX_EVENTS_PER_BATCH || this.getState() === "stopping") break;
           }
 
-          // 2. Flush ready captured reports
-          if (!this.spool.isClosed() && this.getState() !== "stopping") {
+          // 2. Flush ready captured reports only after registry events have no pending rows.
+          if (
+            !this.spool.isClosed() &&
+            this.getState() !== "stopping" &&
+            !this.spool.hasPendingEvents("registry_event")
+          ) {
             const reportRows = this.spool.claimReadyEvents("report_upload", 50, this.nowMs());
             for (const row of reportRows) {
               if (this.spool.isClosed()) break;
               const payload = JSON.parse(row.payloadJson) as ReportUploadPayload;
               const res = await this.cloudClient.uploadReportMessage(payload);
               if (this.spool.isClosed()) break;
-              if (res.ok || res.status === 409) {
+              if (res.ok) {
                 this.spool.markAcked([row.id], this.nowMs());
                 reportsUploaded += 1;
                 this.lastSyncAt = new Date(this.nowMs()).toISOString();
               } else {
-                this.spool.markRetry([row.id], this.nowMs(), this.randomFn);
-                this.lastError = redactSecrets(res.error || `upload report HTTP ${res.status}`, this.knownSecrets);
+                const error = redactSecrets(
+                  res.error || `upload report HTTP ${res.status}`,
+                  this.knownSecrets,
+                );
+                // Production returns 200 for a true idempotency duplicate; 409 means the key conflicts.
+                this.markUploadFailure([row], res.status, error);
+                this.lastError = error;
               }
               if (this.getState() === "stopping") break;
             }

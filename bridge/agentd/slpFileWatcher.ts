@@ -659,25 +659,37 @@ export class SlpFileWatcher {
             origin: {
               source: "agentd_file_capture",
               hubId: this.hub.hubId,
-              project,
-              role: linked?.role,
-              agentId: linked?.agentId,
-              agentName: linked?.name,
+              ...(linked?.agentId ? { agentId: linked.agentId } : {}),
+              ...(linked?.task ? { taskRef: linked.task } : {}),
               reportPath: this.sendPaths ? fullPath : relPath,
-              fileSha256,
-              fileSize: rawBuf.length,
             },
             structuredPayload: {
               reportPath: this.sendPaths ? fullPath : relPath,
-              reportKind: parsedReport.reportKind,
               ...(parsedReport.candidateSha ? { candidateSha: parsedReport.candidateSha } : {}),
-              ...(parsedReport.baseSha ? { baseSha: parsedReport.baseSha } : {}),
-              ...(parsedReport.branch ? { branch: parsedReport.branch } : {}),
               ...(issueKey ? { issueKey } : {}),
               ...(issueId ? { issueId } : {}),
-              ...(linked?.agentId ? { agentId: linked.agentId } : {}),
+              ...(linked?.task ? { taskRef: linked.task } : {}),
+              metadata: {
+                project,
+                ...(linked?.role ? { role: linked.role } : {}),
+                ...(linked?.name ? { agentName: linked.name } : {}),
+                fileSha256,
+                fileSize: rawBuf.length,
+                ...(parsedReport.baseSha ? { baseSha: parsedReport.baseSha } : {}),
+                ...(parsedReport.branch ? { branch: parsedReport.branch } : {}),
+              },
             },
           };
+
+          const spoolPayload = redactValue(
+            reportPayload as unknown as Record<string, unknown>,
+            this.knownSecrets,
+          );
+          // Redaction can expand secret assignments; enforce the server limit on the upload body.
+          if (Buffer.byteLength(String(spoolPayload.body ?? ""), "utf8") > this.maxReportBytes) {
+            result.reportsSkipped += 1;
+            continue;
+          }
 
           const now = this.nowMs();
           const enq = this.spool.enqueueReportWithUploadRecord(
@@ -691,7 +703,7 @@ export class SlpFileWatcher {
             {
               kind: "report_upload",
               dedupKey: `report:${uploadDedupKey}`,
-              payload: redactValue(reportPayload as unknown as Record<string, unknown>, this.knownSecrets),
+              payload: spoolPayload,
               priority: 3, // high coordination priority
               nowMs: now,
             },
