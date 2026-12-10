@@ -18,6 +18,7 @@ ROLES_DIR="$HUB/slp/roles"
 TEMPLATES_DIR="$HUB/slp/templates"
 RIGOUR_SKILL="$HUB/.agents/skills/ky-thuat-thiet-ke-kiem-chung/SKILL.md"
 HANDOFF_SKILL="$HUB/.agents/skills/slp-handoff/SKILL.md"
+VISUAL_QA_SKILL="$HUB/.agents/skills/slp-visual-qa/SKILL.md"
 
 die() { echo "Lỗi: $*" >&2; exit 1; }
 
@@ -1229,7 +1230,7 @@ EOF
     proto_file="$state/protocol.md"
     report_file="$inbox_dir/${name}-report.md"
 
-    prompt="You are SLP $role '$name' for project '$proj' (task_id: $eff_task_id). Role instructions: $role_file - read and follow them first. Handoff instructions: $HANDOFF_SKILL - read and follow them when continuing prior work, replacing another session, approaching context compaction, or stopping mid-task. SLP toolkit folder: $HUB. SLP orchestration folder for this project (protocol, agents): $state. Inbox folder for this run (mode=$ib_mode): $inbox_dir - write your report and any proposal/design files here. Short project protocol (test commands, forbidden areas, invariants, anti-patterns): $proto_file - read it once before starting. Project repo: $proj_path. Default working directory: ${run_dir}${wt_note}. First check your working directory; if it is not $run_dir, do not change anything unless your assignment explicitly designates another worktree or path: write a BLOCKED report and end your turn. Never create another worktree, branch-per-agent or Paseo workspace yourself. For where to work, the assignment is supreme: if it names an existing worktree or branch, that is the only place you work, overriding every general instruction about the working directory (including this prompt)."
+    prompt="You are SLP $role '$name' for project '$proj' (task_id: $eff_task_id). Role instructions: $role_file - read and follow them first. Handoff instructions: $HANDOFF_SKILL - read and follow them when continuing prior work, replacing another session, approaching context compaction, or stopping mid-task. Visual QA instructions: $VISUAL_QA_SKILL - read before implementing or reviewing UI when screenshots are needed. SLP toolkit folder: $HUB. SLP orchestration folder for this project (protocol, agents): $state. Inbox folder for this run (mode=$ib_mode): $inbox_dir - write your report and any proposal/design files here. Short project protocol (test commands, forbidden areas, invariants, anti-patterns): $proto_file - read it once before starting. Project repo: $proj_path. Default working directory: ${run_dir}${wt_note}. First check your working directory; if it is not $run_dir, do not change anything unless your assignment explicitly designates another worktree or path: write a BLOCKED report and end your turn. Never create another worktree, branch-per-agent or Paseo workspace yourself. For where to work, the assignment is supreme: if it names an existing worktree or branch, that is the only place you work, overriding every general instruction about the working directory (including this prompt)."
     if [ "$rigour" = "high" ] && [ -f "$RIGOUR_SKILL" ]; then
       prompt="$prompt Rigour=high: before coding, read $RIGOUR_SKILL (Foundational Thinking -> Statecharts -> Invariants & Verification) and verify all critical invariants and state transitions."
     fi

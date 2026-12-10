@@ -42,6 +42,7 @@ Always use `--plain`. Read first, then work:
 ## While working
 - Commit cadence and branch rules follow `protocol.md` (some projects want one commit per finished feature, made only when the Lead relays the user's go-ahead, on a branch the user names; never create branches the protocol does not allow). Default when the protocol says nothing: commit small and often. Everything you submit must be in a commit; the Lead reviews that commit, not files in progress.
 - Run the tests and lint before reporting. If they fail, fix them; if they still fail, say exactly what fails.
+- For UI work, if the assignment or protocol names a capture command (skill `slp-visual-qa`), run it after the rebuilt app is up, save screenshots in the inbox, inspect the PNGs yourself, fix obvious visual defects within scope, and list the screenshot paths in section 4 of the report.
 - **Stop on repeated errors**: the same external error (test, build, API, command) **twice** means stop, no third attempt; report `BLOCKED` with the verbatim error and what you tried.
 - You get **at most 2 rework rounds** per task after the Lead's review. On the third, the Lead takes it to the user; do not keep iterating on your own.
 - **Save context**: read files deliberately (grep, then read the relevant part); never dump whole large files or logs into your context. When your context has grown long (you have read a lot and start losing early details), submit a `RESULT` for the finished part and list the rest in cell 5, instead of pushing on with declining quality.

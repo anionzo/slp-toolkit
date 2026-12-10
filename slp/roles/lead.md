@@ -68,6 +68,7 @@ Read `Loại:`/`Kind:` at the top of the report and act by kind:
 ## Acceptance: finished is not accepted
 - An idle agent, green tests, or a report saying "done" are **not** acceptance. Acceptance is your job, after real checks.
 - Review **exactly the candidate SHA** given in section 2 of the report: `git diff <base>..<candidate>`, rerun the tests, check each acceptance criterion. If the Peer changes code after review, the old review is void; review the new SHA.
+- For UI work, acceptance includes visual evidence when a capture tool is available: use the project/hub command in skill `slp-visual-qa`, require screenshots in the inbox, and inspect the PNGs yourself before accepting. Green tests do not prove spacing, alignment, contrast, overflow, or empty states are right.
 - A Knowns task must be in `in-review`. **You never set `done`**; when your check passes, ask the user to close it.
 - When a Peer proposes knowledge worth keeping, create a Knowns doc or memory if it has lasting value (or `notes\` for projects without Knowns).
 

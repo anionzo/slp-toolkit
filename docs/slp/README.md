@@ -172,7 +172,7 @@ Watchdog chỉ đánh thức, không quyết định thay Lead. Agent Paseo ph�
 
 Sáu quy tắc tổng hợp từ 17 setup cộng đồng (đã đưa vào `slp/roles/*.md`):
 1. **Báo cáo chuẩn 6 ô** (`RESULT` / `CHALLENGE` / `DECISION_REQUEST` / `BLOCKED`, < 4000 ký tự).
-2. **Xong việc ≠ chấp nhận**: Lead review đúng candidate SHA; code đổi thì review lại.
+2. **Xong việc ≠ chấp nhận**: Lead review đúng candidate SHA; code đổi thì review lại. Với UI, khi hub/project có công cụ chụp màn hình thì nghiệm thu gồm cả ảnh thật theo skill `slp-visual-qa`, không chỉ test xanh.
 3. **Giới hạn theo sự kiện**: tối đa 2 lần làm lại (lần 3 hỏi người dùng); lặp cùng lỗi 2 lần thì dừng `BLOCKED`.
 4. **Ba tầng ưu tiên một chiều**: file vai trò → `protocol.md` (< 40 dòng) → bài giao việc (`assignment.md`).
 5. **Supervisor chỉ đọc**: mỗi vòng trả về đúng `quiet` / `attention` / `partial` / `failed`.
