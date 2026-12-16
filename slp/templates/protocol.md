@@ -15,7 +15,7 @@ Keep this file **under 40 lines**. The Lead reads it before assigning work and c
 - Peer: only within the assignment; beyond it → `DECISION_REQUEST`.
 
 ## Task classes and routing
-- Small, clearly bounded → Sonnet or Gemini Flash; one Peer.
+- Small, clearly bounded (small fix, dependency bump, config, a few files) → Lead does it directly, verifies, and commits (no Peer needed).
 - Cross-module, lifecycle-sensitive → Sonnet; independent review by a different model family.
 - Architecture lock-in → blind design with 2 Peers, Lead scores.
 - Read-only scouting → Haiku or Flash low.
