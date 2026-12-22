@@ -55,6 +55,8 @@ interface CreateRequest {
 interface PluginServerContext {
   addHook(name: "agent.create.before", handler: (e: { request: CreateRequest }) => Promise<CreateRequest | undefined>): (() => void) | void;
   addHook(name: "agent.turn.after", handler: (e: { agent: HookAgent; turnId: string | null; outcome: TurnOutcome }) => Promise<void>): (() => void) | void;
+  addHook(name: "agent.archive.after", handler: (e: { agent: HookAgent; archivedAt: string }) => Promise<void>): (() => void) | void;
+  addHook(name: "agent.close.after", handler: (e: { agent: HookAgent }) => Promise<void>): (() => void) | void;
 }
 
 export interface SlpMeta {
@@ -123,6 +125,31 @@ export function buildEvent(agent: HookAgent, meta: SlpMeta, turnId: string | nul
     turn_id: turnId,
     outcome: kind,
     error: kind === "failed" ? (outcome as { error?: { message?: string } }).error?.message ?? null : null,
+    project: meta.project,
+    role: meta.role,
+    name: meta.name,
+    task_id: meta.task,
+    origin: meta.origin,
+    report_path: meta.report,
+    cwd: agent.cwd ?? null,
+    ts: nowSec,
+  };
+}
+
+export function buildLifecycleEvent(
+  agent: HookAgent,
+  meta: SlpMeta,
+  status: "archived" | "closed",
+  nowSec: number,
+  dedupKey: string | null = null,
+) {
+  return {
+    event_id: eventId(agent.id, dedupKey, status, nowSec),
+    agent_id: agent.id,
+    turn_id: null,
+    outcome: status,
+    status,
+    error: null,
     project: meta.project,
     role: meta.role,
     name: meta.name,
@@ -407,9 +434,52 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  const writeLifecycleOutbox = (
+    hookName: "agent.archive.after" | "agent.close.after",
+    agent: HookAgent,
+    status: "archived" | "closed",
+    rawTs?: string,
+  ) => {
+    try {
+      const meta = metaFromAgent(agent);
+      if (!meta) return;
+      const cfg = loadConfig();
+      if (!projectAllowed(cfg, meta.project)) return;
+      const sink = cfg.sink || "outbox";
+      if (sink !== "outbox" && sink !== "both") return;
+      const parsedMs = rawTs ? Date.parse(rawTs) : Number.NaN;
+      const tsSec = Number.isFinite(parsedMs) ? Math.floor(parsedMs / 1000) : Math.floor(Date.now() / 1000);
+      const dedupKey = status === "archived" && rawTs ? rawTs : null;
+      const event = buildLifecycleEvent(agent, meta, status, tsSec, dedupKey);
+      writeOutbox(cfg.outboxDir || path.join(meta.home || slpHome(), "cloud", "outbox"), event);
+    } catch (err) {
+      appendHookError({ hook: hookName, agentId: agent?.id, error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  let removeArchive: (() => void) | void;
+  try {
+    removeArchive = server.addHook("agent.archive.after", async ({ agent, archivedAt }) => {
+      writeLifecycleOutbox("agent.archive.after", agent, "archived", archivedAt);
+    });
+  } catch {
+    // Older Paseo runtimes (< 0.21) may not expose agent.archive.after.
+  }
+
+  let removeClose: (() => void) | void;
+  try {
+    removeClose = server.addHook("agent.close.after", async ({ agent }) => {
+      writeLifecycleOutbox("agent.close.after", agent, "closed");
+    });
+  } catch {
+    // Older Paseo runtimes (< 0.21) may not expose agent.close.after.
+  }
+
   return () => {
     clearInterval(flushTimer);
     if (typeof removeCreate === "function") removeCreate();
     if (typeof removeTurn === "function") removeTurn();
+    if (typeof removeArchive === "function") removeArchive();
+    if (typeof removeClose === "function") removeClose();
   };
 }

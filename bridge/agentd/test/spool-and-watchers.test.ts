@@ -404,4 +404,76 @@ describe("SlpFileWatcher, 6-section report parser, and secret redaction (AC-7, N
     expect(parseSixSectionReport("Just random markdown")).toBeNull();
     expect(redactSecrets("secret: mySuperSecret123")).toBe("secret: [REDACTED]");
   });
+
+  test("OutboxWatcher preserves status and formats activity for archived/closed lifecycle events", () => {
+    const home = makeTempDir("slp-outbox-lifecycle-");
+    const outboxDir = path.join(home, "cloud", "outbox");
+    const dbPath = path.join(home, "agentd", "spool.db");
+    fs.mkdirSync(outboxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(outboxDir, "arch-1.json"),
+      JSON.stringify({
+        event_id: "arch-1",
+        agent_id: "agent-arch-1",
+        turn_id: null,
+        outcome: "archived",
+        status: "archived",
+        error: null,
+        project: "slp-toolkit",
+        role: "peer",
+        name: "peer-arch",
+        task_id: "ITSAP-99",
+        origin: "slp",
+        report_path: "",
+        cwd: "/repo",
+        ts: 1797913800,
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(outboxDir, "close-1.json"),
+      JSON.stringify({
+        event_id: "close-1",
+        agent_id: "agent-close-1",
+        turn_id: null,
+        outcome: "closed",
+        status: "closed",
+        error: null,
+        project: "slp-toolkit",
+        role: "peer",
+        name: "peer-close",
+        task_id: "ITSAP-99",
+        origin: "slp",
+        report_path: "",
+        cwd: "/repo",
+        ts: 1797913801,
+      }),
+      "utf8",
+    );
+
+    const spool = new DurableSpool({ dbPath });
+    try {
+      const watcher = new OutboxWatcher({
+        slpHome: home,
+        spool,
+        hub: HUB,
+        sendPaths: true,
+        enableFsWatch: false,
+      });
+      const res = watcher.sweep();
+      expect(res.ingested).toBe(2);
+      const events = spool
+        .claimReadyEvents("registry_event", 10)
+        .map((row) => JSON.parse(row.payloadJson) as Record<string, unknown>);
+      const archived = events.find((e) => e.agentId === "agent-arch-1")!;
+      const closed = events.find((e) => e.agentId === "agent-close-1")!;
+      expect(archived.status).toBe("archived");
+      expect(archived.activity).toBe("agent archived");
+      expect(closed.status).toBe("closed");
+      expect(closed.activity).toBe("agent closed");
+    } finally {
+      spool.close();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

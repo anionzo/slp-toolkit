@@ -84,6 +84,7 @@ export interface PluginOutboxEvent {
   agent_id: string;
   turn_id: string | null;
   outcome: string;
+  status?: string;
   error: string | null;
   project: string;
   role: string;

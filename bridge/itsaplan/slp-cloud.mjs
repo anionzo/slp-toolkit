@@ -184,6 +184,8 @@ function outboxActivity(raw, secret = "") {
   if (outcome === "completed") activity = "turn completed";
   else if (outcome === "failed") activity = error ? `turn failed: ${error}` : "turn failed";
   else if (outcome === "canceled") activity = error ? `turn canceled: ${error}` : "turn canceled";
+  else if (outcome === "archived") activity = "agent archived";
+  else if (outcome === "closed") activity = "agent closed";
   else activity = outcome ? `turn ${outcome}` : "turn ended";
   return activity.slice(0, 2000);
 }
@@ -204,6 +206,7 @@ function buildOutboxEvent(raw, hub, sendPaths, secret = "") {
   if (nonEmpty(raw.name)) ev.name = raw.name;
   if (nonEmpty(raw.task_id)) ev.task = raw.task_id;
   if (nonEmpty(raw.report_path)) ev.report = raw.report_path;
+  if (nonEmpty(raw.status)) ev.status = oneLine(raw.status, secret).slice(0, 4000);
   if (sendPaths && nonEmpty(raw.cwd)) ev.cwd = raw.cwd;
   return { event: ev };
 }

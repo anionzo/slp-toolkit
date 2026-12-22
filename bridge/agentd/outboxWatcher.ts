@@ -68,6 +68,8 @@ function formatOutboxActivity(raw: Partial<PluginOutboxEvent>, knownSecrets: rea
   if (outcome === "completed") activity = "turn completed";
   else if (outcome === "failed") activity = error ? `turn failed: ${error}` : "turn failed";
   else if (outcome === "canceled") activity = error ? `turn canceled: ${error}` : "turn canceled";
+  else if (outcome === "archived") activity = "agent archived";
+  else if (outcome === "closed") activity = "agent closed";
   else activity = outcome ? `turn ${outcome}` : "turn ended";
   return activity.slice(0, 2000);
 }
@@ -104,6 +106,9 @@ export function normalizePluginOutboxEvent(
   if (nonEmptyString(obj.name)) ev.name = obj.name!.trim();
   if (nonEmptyString(obj.task_id)) ev.task = obj.task_id!.trim();
   if (nonEmptyString(obj.report_path)) ev.report = obj.report_path!.trim();
+  if (nonEmptyString(obj.status)) {
+    ev.status = redactSecrets(obj.status!.trim(), knownSecrets).replace(/[\r\n]/g, " ").trim().slice(0, 4000);
+  }
   if (sendPaths && nonEmptyString(obj.cwd)) ev.cwd = obj.cwd!.trim();
 
   const redacted = redactValue(ev, knownSecrets);

@@ -252,3 +252,65 @@ test("default outbox mode never calls fetch or spawns processes and emits exact 
     else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
   }
 });
+
+test("archive and close hooks write outbox lifecycle events without calling fetch", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "slp-home-lifecycle-"));
+  const cfgPath = path.join(home, "bridge.json");
+  fs.writeFileSync(cfgPath, JSON.stringify({ sink: "both", workerUrl: "http://worker.test", hmacSecret: "secret" }), "utf8");
+  const prev = { cfg: process.env.SLP_BRIDGE_CONFIG, fetch: globalThis.fetch };
+  let fetchCalled = 0;
+  process.env.SLP_BRIDGE_CONFIG = cfgPath;
+  globalThis.fetch = async () => {
+    fetchCalled += 1;
+    throw new Error("lifecycle hooks must not post to worker");
+  };
+  try {
+    const server = fakeServer();
+    const dispose = contribute(server as any);
+    const meta = { ...metaFromEnv(env)!, home };
+
+    await server.hooks["agent.archive.after"]({ agent: { id: "non-slp", metadata: {} }, archivedAt: "2026-12-22T04:30:00.000Z" });
+    await server.hooks["agent.close.after"]({ agent: { id: "non-slp", metadata: {} } });
+
+    await server.hooks["agent.archive.after"]({ agent: { id: "a-arch", cwd: "/repo", metadata: { slp: meta } }, archivedAt: "2026-12-22T04:30:00.000Z" });
+    await server.hooks["agent.archive.after"]({ agent: { id: "a-arch", cwd: "/repo", metadata: { slp: meta } }, archivedAt: "2026-12-22T04:30:00.000Z" });
+    await server.hooks["agent.close.after"]({ agent: { id: "a-close", cwd: "/repo", metadata: { slp: meta } } });
+
+    assert.equal(fetchCalled, 0);
+    const outboxDir = path.join(home, "cloud", "outbox");
+    const files = fs.readdirSync(outboxDir).sort();
+    assert.equal(files.length, 2);
+    const events = files.map((f) => JSON.parse(fs.readFileSync(path.join(outboxDir, f), "utf8")));
+    const archived = events.find((e) => e.agent_id === "a-arch");
+    const closed = events.find((e) => e.agent_id === "a-close");
+    assert.equal(archived.outcome, "archived");
+    assert.equal(archived.status, "archived");
+    assert.equal(archived.turn_id, null);
+    assert.equal(archived.ts, Math.floor(Date.parse("2026-12-22T04:30:00.000Z") / 1000));
+    assert.equal(closed.outcome, "closed");
+    assert.equal(closed.status, "closed");
+    assert.equal(closed.turn_id, null);
+    if (typeof dispose === "function") dispose();
+  } finally {
+    globalThis.fetch = prev.fetch;
+    if (prev.cfg === undefined) delete process.env.SLP_BRIDGE_CONFIG;
+    else process.env.SLP_BRIDGE_CONFIG = prev.cfg;
+  }
+});
+
+test("plugin still starts if runtime rejects archive/close hook names", () => {
+  const server = {
+    hooks: {} as Record<string, Handler>,
+    addHook(name: string, handler: Handler) {
+      if (name === "agent.archive.after" || name === "agent.close.after") {
+        throw new Error(`Unsupported hook: ${name}`);
+      }
+      this.hooks[name] = handler;
+      return () => delete this.hooks[name];
+    },
+  };
+  const dispose = contribute(server as any);
+  assert.ok(server.hooks["agent.create.before"]);
+  assert.ok(server.hooks["agent.turn.after"]);
+  if (typeof dispose === "function") dispose();
+});
