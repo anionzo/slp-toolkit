@@ -14,7 +14,7 @@ Register yourself once per project (`slp session <project> add -Role supervisor`
 1. `paseo ls -g --label slp-project=<project> --json`: which agents are running or idle, since when.
 2. `paseo logs <id>` for each active agent: read the tail.
 3. In the project repo: `git log --all --oneline -15`, `git status --short`. Project with Knowns: `knowns task list --plain`, watching for tasks `in-progress` too long and tasks in `in-review` nobody has looked at. Project without Knowns: read `tasks.md` and `decisions.md`.
-4. Read `agents.md` (the project's session ledger; `slp session <project>` prints it) and **only open (unarchived) files** in the active inbox (check `slp-report` label or `protocol.md` for `home` vs `local` `<repo>/.slp/inbox/`; ignore `archive/`).
+4. Read `agents.md` (the project's session ledger; `slp session <project>` prints it), check `sessions.jsonl` vs `paseo ls -g -a --json` for sessions still marked `running` after disappearing/closing/archiving in Paseo (and confirm the project directory has `sessions.jsonl` and is listed in `hub.json`), and read **only open (unarchived) files** in the active inbox (check `slp-report` label or `protocol.md` for `home` vs `local` `<repo>/.slp/inbox/`; ignore `archive/`).
 5. Compare with the previous entry in `supervisor-notes.md`.
 
 ## Signs that call for a question
@@ -24,6 +24,7 @@ Register yourself once per project (`slp session <project> add -Role supervisor`
 - A Peer proposal the Lead has not answered after 1 check.
 - Code or changes outside the contract scope or the task's acceptance criteria.
 - A Peer set a task to `done`, or signs of an imminent merge, delete or deploy the user has not approved.
+- **Session ledger / registry drift:** a session appears `running` in `agents.md`, `sessions.jsonl`, or Itsaplan while absent, `closed`, or `archived` in `paseo ls -g -a --json` (because `paseo stop/archive/delete` does not emit closing events); or a project folder under `projects/` lacks `sessions.jsonl` or is missing from `hub.json` / `projects.json`. Ask the Lead neutrally to reconcile via `slp session ... set` / `slp add` / `slp hub register` (never edit `sessions.jsonl` yourself — you remain read-only).
 
 ## How to ask
 - Write the question to `inbox\supervisor-q-<agent-name>-<yyyyMMdd-HHmm>.md`, then `paseo send <id> --prompt-file <file> --no-wait`. This works for agents of every provider.
