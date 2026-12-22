@@ -820,12 +820,13 @@ EOF
   watch)
     # Watchdog không tốn token: agent đã xong lượt (idle/closed) và có report mới hơn lần hoạt động cuối của agent cha (Lead)
     # => Lead chưa nhặt kết quả. --nudge thì paseo send nhắc Lead + Supervisor đang hoạt động (agents.md), mỗi report tối đa 3 lần, cách nhau >= 60 phút.
-    proj=""; nudge=0; grace=10; every=15; w_install=0; w_uninstall=0
+    proj=""; nudge=0; grace=10; every=15; w_install=0; w_uninstall=0; no_cloud_sync=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --nudge) nudge=1; shift ;;
         --grace) grace="${2:-}"; shift 2 ;;
         --every) every="${2:-}"; shift 2 ;;
+        --no-cloud-sync) no_cloud_sync=1; shift ;;
         --install) w_install=1; shift ;;
         --uninstall) w_uninstall=1; shift ;;
         --project|-p) proj="${2:-}"; shift 2 ;;
@@ -992,8 +993,8 @@ PY
       esac
     done
     printf '%s\n' "$out" | sed -n 's/^SEND|[^|]*|//p' | sort -u | while read -r f; do rm -f "$f"; done
-    # Hub có <SLP_HOME>/cloud.json thì cùng lịch đẩy hub.json + sessions.jsonl lên sổ đăng ký SLP của Itsaplan.
-    if [ "$nudge" -eq 1 ] && [ -f "$DATA/cloud.json" ] && [ -f "$HUB/bridge/itsaplan/slp-cloud.mjs" ]; then
+    # Hub có <SLP_HOME>/cloud.json thì cùng lịch đẩy hub.json + sessions.jsonl lên sổ đăng ký SLP của Itsaplan (bỏ qua nếu truyền --no-cloud-sync khi slp-agentd đang đảm nhiệm).
+    if [ "$nudge" -eq 1 ] && [ "$no_cloud_sync" -eq 0 ] && [ -f "$DATA/cloud.json" ] && [ -f "$HUB/bridge/itsaplan/slp-cloud.mjs" ]; then
       if command -v node >/dev/null 2>&1; then
         SLP_HOME="$DATA" node "$HUB/bridge/itsaplan/slp-cloud.mjs" sync --once 2>&1 | sed 's/^/  /' || true
       else

@@ -24,6 +24,7 @@ interface CloudFileConfig {
   teamId?: string | number;
   registryKeyEnv?: string;
   sendPaths?: boolean;
+  enableWs?: boolean;
   paseoWsUrl?: string;
   reportPattern?: string;
   syncScopes?: string[];
@@ -193,7 +194,7 @@ export function loadAgentdConfig(
     maxReportBytes: Number(env.SLP_AGENTD_MAX_REPORT_BYTES || cloudCfg.maxReportBytes || DEFAULT_MAX_REPORT_BYTES),
     issueSessionTokens: cloudCfg.issueSessionTokens !== false,
     enableFsWatch: env.SLP_AGENTD_DISABLE_FS_WATCH !== "1",
-    enableWs: env.SLP_AGENTD_DISABLE_WS !== "1",
+    enableWs: env.SLP_AGENTD_DISABLE_WS !== "1" && cloudCfg.enableWs !== false,
     mirrorBindings,
     mirrorOperationTimeoutMs: Number(
       env.SLP_MIRROR_OPERATION_TIMEOUT_MS ||
